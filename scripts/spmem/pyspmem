@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Run python in the `spmem` env with the import environment SpMem needs.
+#
+# node_env.sh sets PYTHONNOUSERSITE=1, which is MANDATORY here: this node's
+# ~/.local/lib/python3.10/site-packages contains a broken `xformers` whose
+# fmha backend imports a flash_attn that isn't fully installed. diffusers
+# probes for xformers at import time, so without this, merely importing
+# AutoencoderKLCogVideoX raises ModuleNotFoundError. Suppressing user site also
+# keeps CogVideoX on torch SDPA, which is what we want anyway — its own
+# attention processor splits the fused text+visual sequence and swapping in
+# xformers attention breaks it (226-vs-17550 shape error).
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/node_env.sh"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/lib64:${SPMEM_ENV}/lib"
+cd "$REPO_ROOT"
+exec "${SPMEM_ENV}/bin/python" "$@"

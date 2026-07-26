@@ -2,10 +2,9 @@
 # Run python in the `3d-belief` env with the library path the repo's own rollout
 # scripts set. open3d needs libGL.so.1 from $CONDA_PREFIX/lib, but that dir must
 # come AFTER the system dirs or it shadows the NVIDIA driver (libcuda.so.1).
-ENV_PREFIX=/home/zwen19/scratchtshu2/zwen19/miniconda3/envs/3d-belief
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/lib64:${ENV_PREFIX}/lib"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/node_env.sh"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/lib64:${DB_ENV}/lib"
 export XFORMERS_DISABLED=1
-export PYTHONUNBUFFERED=1
 export OBJAVERSE_DATA_DIR="${OBJAVERSE_DATA_DIR:-data/2023_07_28}"
 export OBJAVERSE_HOUSES_DIR="${OBJAVERSE_HOUSES_DIR:-data/houses_2023_07_28}"
-exec "${ENV_PREFIX}/bin/python" "$@"
+exec "${DB_ENV}/bin/python" "$@"

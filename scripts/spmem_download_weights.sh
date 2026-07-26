@@ -1,14 +1,31 @@
 #!/usr/bin/env bash
+# Download the three SpMem checkpoints into third_party/spmem/ckpt (~47 GB).
+#
+# Uses snapshot_download rather than the CLI: huggingface_hub 1.x dropped the
+# `huggingface_hub.commands.huggingface_cli` entry point, and the python API is
+# stable across both 0.x and 1.x.
 set -uo pipefail
-R=/weka/scratch/tshu2/zwen19/3d-belief; S=$R/third_party/spmem
-export HF_HOME=$R/third_party/hf_cache
+source "$(dirname "${BASH_SOURCE[0]}")/spmem/node_env.sh"
 export HF_HUB_ENABLE_HF_TRANSFER=0
-P=/home/zwen19/scratchtshu2/zwen19/miniconda3/envs/3d-belief/bin/python
-echo "[$(date +%T)] === spmem_ckpt ==="
-$P -m huggingface_hub.commands.huggingface_cli download ysmikey/spmem_ckpt --local-dir $S/ckpt/spmem_ckpt 2>&1 | tail -3
-echo "[$(date +%T)] === Qwen2.5-VL-7B-Instruct ==="
-$P -m huggingface_hub.commands.huggingface_cli download Qwen/Qwen2.5-VL-7B-Instruct --local-dir $S/ckpt/Qwen2.5-VL-7B-Instruct 2>&1 | tail -3
-echo "[$(date +%T)] === DA3NESTED-GIANT-LARGE ==="
-$P -m huggingface_hub.commands.huggingface_cli download depth-anything/DA3NESTED-GIANT-LARGE --local-dir $S/ckpt/DA3NESTED-GIANT-LARGE 2>&1 | tail -3
-echo "[$(date +%T)] === DONE ==="
-du -sh $S/ckpt/* 2>/dev/null
+
+"$DB_ENV/bin/python" - "$REPO_ROOT/third_party/spmem/ckpt" <<'PY'
+import sys, time
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+ckpt_root = Path(sys.argv[1])
+REPOS = [
+    ("ysmikey/spmem_ckpt", "spmem_ckpt"),
+    ("Qwen/Qwen2.5-VL-7B-Instruct", "Qwen2.5-VL-7B-Instruct"),
+    ("depth-anything/DA3NESTED-GIANT-LARGE", "DA3NESTED-GIANT-LARGE"),
+]
+for repo_id, name in REPOS:
+    dest = ckpt_root / name
+    print(f"[{time.strftime('%T')}] === {repo_id} -> {dest} ===", flush=True)
+    t0 = time.time()
+    snapshot_download(repo_id=repo_id, local_dir=str(dest), max_workers=8)
+    print(f"[{time.strftime('%T')}] done in {time.time()-t0:.0f}s", flush=True)
+print("ALL DOWNLOADS COMPLETE", flush=True)
+PY
+
+du -sh "$REPO_ROOT"/third_party/spmem/ckpt/* 2>/dev/null

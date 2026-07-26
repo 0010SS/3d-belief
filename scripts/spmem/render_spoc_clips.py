@@ -78,6 +78,15 @@ def main():
     ap.add_argument("--prompt", default=DEFAULT_PROMPT)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--skip-existing", action="store_true", default=True)
+    # Rendering is the slow stage (~7.6 s/clip), so it shards across workers.
+    # Shards render only; the column files (videos.txt/trackings.txt/prompts.txt)
+    # must cover the WHOLE corpus, so they are written by a final unsharded pass
+    # that skips the already-rendered clips.
+    ap.add_argument("--shard", type=int, default=0)
+    ap.add_argument("--num-shards", type=int, default=1)
+    ap.add_argument("--no-columns", action="store_true",
+                    help="skip writing videos.txt/trackings.txt/prompts.txt "
+                         "(set on sharded workers)")
     args = ap.parse_args()
 
     from demo_da3 import render_tracking_maps_from_cache
@@ -87,7 +96,13 @@ def main():
         clips = clips[: args.limit]
     if not clips:
         raise SystemExit(f"no clips in {args.clips}")
-    print(f"[render] {len(clips)} clips", flush=True)
+    all_clips = clips
+    if args.num_shards > 1:
+        clips = [c for i, c in enumerate(clips) if i % args.num_shards == args.shard]
+        print(f"[render] shard {args.shard}/{args.num_shards}: "
+              f"{len(clips)}/{len(all_clips)} clips", flush=True)
+    else:
+        print(f"[render] {len(clips)} clips", flush=True)
 
     args.out.mkdir(parents=True, exist_ok=True)
     cfg_dir = args.config_out or Path(str(args.out) + "_config")
@@ -117,11 +132,21 @@ def main():
             write_video(list(tracking[: FUTURE_LEN + 1]), trk_p)
             (cdir / "prompt.txt").write_text(args.prompt)
 
-        videos.append(str(vid_p.resolve()))
-        trackings.append(str(trk_p.resolve()))
-        prompts.append(args.prompt)
+        # Only list clips whose pair actually exists — a truncated or failed
+        # render must not end up in the trainer's column files.
+        if vid_p.exists() and trk_p.exists():
+            videos.append(str(vid_p.resolve()))
+            trackings.append(str(trk_p.resolve()))
+            prompts.append(args.prompt)
+        else:
+            print(f"[render] WARN: {clip_id} incomplete, excluded", flush=True)
         if (i + 1) % 25 == 0:
             print(f"[render] {i+1}/{len(clips)}", flush=True)
+
+    if args.no_columns:
+        print(f"[render] shard {args.shard} done: {len(videos)} clips rendered "
+              "(columns skipped)", flush=True)
+        return
 
     (cfg_dir / "videos.txt").write_text("\n".join(videos) + "\n")
     (cfg_dir / "trackings.txt").write_text("\n".join(trackings) + "\n")

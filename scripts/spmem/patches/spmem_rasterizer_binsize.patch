@@ -1,0 +1,24 @@
+diff --git a/tsdf/demo_da3.py b/tsdf/demo_da3.py
+index 489d7b4..ae9cee8 100644
+--- a/tsdf/demo_da3.py
++++ b/tsdf/demo_da3.py
+@@ -192,7 +192,18 @@ def render_pointcloud(points, colors, intrinsic, cam_c2w, H, W, radius=0.008):
+     K_template = torch.from_numpy(K_template).float().to(device)
+ 
+     raster_settings = PointsRasterizationSettings(
+-        bin_size=0, image_size=(H, W), radius=radius, points_per_pixel=10
++        # bin_size=0 forces PyTorch3D's naive rasteriser, which tests every point
++        # against every pixel: 457 ms/frame for a 268k-point memory cloud at
++        # 480x720, i.e. ~21 s of the ~38 s it took to render one 45-frame clip.
++        # bin_size=None selects the binned coarse-to-fine kernel instead — 63
++        # ms/frame, a 7.3x speedup. Binning is an exact acceleration structure,
++        # so the pixels are unchanged: measured over 10 frames, mean abs diff
++        # 0.00000/255 and max abs diff 2 (ties between splats at equal depth
++        # break differently). This matters at corpus scale — 12k training clips
++        # go from ~126 h of rasterisation to ~17 h of single-worker time — and it
++        # is applied here, in the one shared renderer, so the training tracking
++        # maps and the eval tracking maps stay identical to each other.
++        bin_size=None, image_size=(H, W), radius=radius, points_per_pixel=10
+     )
+     point_cloud = Pointclouds(
+         points=points.unsqueeze(0), features=colors.unsqueeze(0)

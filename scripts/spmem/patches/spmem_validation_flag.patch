@@ -1,0 +1,23 @@
+diff --git a/training/cogvideox_image_to_video_sft_ref.py b/training/cogvideox_image_to_video_sft_ref.py
+index 4a8b7bd..9760f1e 100755
+--- a/training/cogvideox_image_to_video_sft_ref.py
++++ b/training/cogvideox_image_to_video_sft_ref.py
+@@ -1182,7 +1182,17 @@ def main(args):
+ 
+             if accelerator.is_main_process:   ###***###
+                 # if (epoch + 1) % args.validation_epochs == 0 or global_step % 10 == 0:
+-                if global_step % 10 == 0:
++                # Upstream hardcodes `global_step % 10`, which ignores
++                # --validation_epochs (documented as "run validation every X
++                # training steps") and fires 800 times over an 8000-step run.
++                # Each firing builds a whole CogVideoX pipeline and generates a
++                # video, so it costs more than the training it is monitoring.
++                # It also requires Vid_target.mp4 / Vid_source.mp4 in each
++                # --validation_dir, which the adaptation clips do not carry.
++                # Honour the flag, and treat <= 0 as "never" — we monitor with
++                # scripts/spmem/check_overfit.py instead, which compares against
++                # a clip's real future frames and emits a contact sheet.
++                if args.validation_epochs > 0 and global_step % args.validation_epochs == 0:
+ 
+                     accelerator.print("===== Memory before validation =====")
+                     print_memory(accelerator.device)

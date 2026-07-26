@@ -7,19 +7,29 @@ downstream number, so this must pass before any generation is trusted.
 
 Checks
 ------
-1. **Self-render.** Render the observed frame's own VGGT point cloud from the
-   observed frame's own pose (identity in the exported frame). If
-   ``convert_extrinsics_pytorch3d`` matches the benchmark's OpenCV c2w
-   convention, the render must reproduce the source RGB wherever points land.
-   Reported as PSNR / correlation over the covered pixels.
+1. **Self-render alignment.** Render the observed frame's own VGGT point cloud
+   from the observed frame's own pose (identity in the exported frame) and find
+   the integer image shift that best correlates the render with the source. A
+   correct convention peaks at zero shift.
 2. **Letterbox.** The rendered content must fall entirely inside the central
    480x480 column band of the 480x720 canvas, and the unletterbox round-trip
    must be geometrically identity.
 3. **Rotation sign.** Yawing the camera left must move world content to the
    right in image space. Catches a transposed / inverted rotation.
 
-A wrong convention typically shows up as near-zero coverage, a mirrored image,
-or a very low correlation.
+The corr > 0.90 threshold on check 1 is reachable and meaningful: with the memory
+cloud unprojected through the benchmark intrinsics
+(``export_spmem_inputs.memory_cloud_benchmark_K``) a self-render scores ~0.99 /
+~31 dB. It is NOT reachable if the cloud is unprojected through VGGT's own
+estimated intrinsics — that carries the wrong FOV (88.4 deg vs the true 104.1),
+renders inset inside the letterbox band, and scores ~0.71 / 18 dB. So a failure
+here most often means the export used the wrong memory intrinsics, not that the
+threshold is too strict.
+
+Check 1 also reports the integer shift that best correlates render with source.
+That separates a *registration* error (best shift far from zero, with a large
+correlation gain) from a photometric one (best shift at zero, low correlation) —
+useful for telling a pose-convention bug apart from an intrinsics bug.
 """
 from __future__ import annotations
 
@@ -61,6 +71,38 @@ def psnr(a, b, mask):
     b = b.astype(np.float64)[mask]
     mse = np.mean((a - b) ** 2)
     return 99.0 if mse < 1e-9 else 10 * np.log10(255.0 ** 2 / mse)
+
+
+def best_shift(render, source, mask, max_shift=6):
+    """Integer shift of `render` that best correlates with `source`.
+
+    Returns (dy, dx, corr_at_best, corr_at_zero). Only pixels covered by the
+    render (after shifting) participate, so holes in the splat render do not
+    penalise a correctly registered image.
+    """
+    r = render.astype(np.float64)
+    s = source.astype(np.float64)
+    best = (0, 0, -2.0)
+    zero = -2.0
+    for dy in range(-max_shift, max_shift + 1):
+        for dx in range(-max_shift, max_shift + 1):
+            rs = np.roll(np.roll(r, dy, axis=0), dx, axis=1)
+            ms = np.roll(np.roll(mask, dy, axis=0), dx, axis=1)
+            # Drop the wrapped border so np.roll's wraparound cannot create
+            # spurious matches.
+            inner = np.zeros_like(ms)
+            b = max_shift
+            inner[b:-b, b:-b] = True
+            m = ms & inner
+            if m.sum() < 200:
+                continue
+            m3 = np.repeat(m[..., None], 3, axis=2)
+            c = np.corrcoef(rs[m3], s[m3])[0, 1]
+            if dy == 0 and dx == 0:
+                zero = c
+            if c > best[2]:
+                best = (dy, dx, c)
+    return best[0], best[1], best[2], zero
 
 
 def yaw_matrix(deg):
@@ -116,21 +158,58 @@ def main():
     else:
         corr = 0.0
 
-    print(f"[val] 1. self-render: coverage={cov:.3f} psnr={p:.2f}dB corr={corr:.4f}")
-    if cov < 0.15:
-        print("      FAIL: almost nothing rendered — pose convention is likely wrong")
+    # Coverage is judged INSIDE the 480x480 content band, not over the whole
+    # canvas. The memory cloud carries one point per VGGT pixel (518^2 = 268k)
+    # for a 230k-pixel band, so a cloud in the benchmark camera's geometry fills
+    # the band essentially completely. A loose whole-canvas threshold let a real
+    # bug through once: unprojecting with VGGT's estimated intrinsics (88.4 deg,
+    # anisotropic fx/fy 1.20) instead of the benchmark's (104.1 deg, 1.01) shrank
+    # the content into a 365x431 box covering 68% of the band. That still looks
+    # plausible by eye but scores corr 0.71 vs 0.99. See
+    # memory_cloud_benchmark_K in export_spmem_inputs.py.
+    band_cov = float(self_mask[:, X_OFF:X_OFF + SQUARE].mean())
+    dy, dx, corr_best, corr_zero = best_shift(rgb240, rgb, m240)
+    print(f"[val] 1. self-render: band_coverage={band_cov:.3f} "
+          f"canvas_coverage={cov:.3f} psnr={p:.2f}dB corr={corr:.4f}")
+    print(f"[val]    alignment: best shift=(dy={dy:+d}, dx={dx:+d}) "
+          f"corr={corr_best:.4f} (corr at zero shift={corr_zero:.4f})")
+    if band_cov < 0.90:
+        print(f"      FAIL: only {band_cov:.1%} of the content band is covered "
+              "(expected >90%). The memory cloud is not in the benchmark "
+              "camera's geometry — check --memory-intrinsics benchmark — or the "
+              "pose convention is wrong.")
         ok = False
     if corr < 0.90:
         print("      FAIL: render does not match the source frame "
-              "(expected corr > 0.90 on covered pixels)")
+              "(expected corr > 0.90 on covered pixels).")
+        gain = corr_best - corr_zero
+        if gain > 0.05:
+            print(f"      -> shifting by ({dx:+d},{dy:+d}) recovers {gain:.3f}: "
+                  "this looks like a POSE/registration error.")
+        else:
+            print("      -> zero shift is already optimal, so the geometry is "
+                  "registered but warped: this looks like an INTRINSICS error. "
+                  "Check that the export ran with --memory-intrinsics benchmark.")
         ok = False
 
     # ── 2. letterbox containment ─────────────────────────────────────────────
-    print(f"[val] 2. letterbox: fraction of coverage outside central band={outside:.5f}")
-    if outside > 1e-4:
-        print("      FAIL: content rendered outside the 480x480 band — "
-              "intrinsics/letterbox mismatch")
+    # Points sitting exactly on the band edge splat a couple of pixels into the
+    # side bars, so the tolerance has to come from the splat radius rather than
+    # being ~0. PyTorch3D's rasteriser takes `radius` in NDC, where the SHORTER
+    # image side spans [-1, 1] — so radius_px = radius * min(H, W) / 2 (1.92 px
+    # at the default 0.008). Worst case that bleeds ceil(radius_px) columns past
+    # each of the two band edges over the full height.
+    radius_px = args.point_radius * min(GEN_H, GEN_W) / 2.0
+    bleed_budget = 2.0 * np.ceil(radius_px) * GEN_H / (GEN_H * GEN_W)
+    tol = 1.5 * bleed_budget   # 1.5x headroom for antialiased edge coverage
+    print(f"[val] 2. letterbox: fraction of coverage outside central band="
+          f"{outside:.5f} (splat-radius budget {bleed_budget:.5f}, tol {tol:.5f})")
+    if outside > tol:
+        print("      FAIL: content rendered outside the 480x480 band by more "
+              "than the splat radius explains — intrinsics/letterbox mismatch")
         ok = False
+    else:
+        print("      OK: bleed is within what the splat radius accounts for")
 
     # ── 3. rotation sign ─────────────────────────────────────────────────────
     def centroid_x(mask):

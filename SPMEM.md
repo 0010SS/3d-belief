@@ -420,19 +420,29 @@ Decisions:
 1. `build_spoc_clips.py` refuses any house appearing in 3D-CORE, and asserts
    disjointness after building. `--allow-contaminated` exists only to make the
    guard explicit; it is never used for reported numbers.
-2. **Adaptation corpus = the on-disk SPOC trajectories**
-   (`data/spoc_trajectories_val`), restricted to the **69 contamination-free
-   houses** — 41 of which have ≥45 frames → **438 clips** at stride 8. This is
-   the SPOC data already present in the dev tree; no extra download is needed.
-3. **Fairness note / known asymmetry.** `dfot_finetune_spoc.ckpt` was finetuned
-   on the full SPOC *re-rendered train* split (`all_rerendered_root`, 881 GB),
-   which is **not** present in the dev `data/` and is not used here. So SpMem
-   adapts on contamination-free SPOC *val* trajectories while DFoT was tuned on
-   the official SPOC *train* split. Both are the same simulator / distribution,
-   but the corpora are not identical — this is a deliberate, documented
-   trade-off (avoid a 1.6–2.4 TB download for a corpus we don't otherwise need).
-   If an exact-corpus match is later required, the train split can be fetched
-   from HF (`SCAI-JHU/3d-belief`, `data/all_rerendered_root_parts`).
+2. **Adaptation corpus = the SPOC re-rendered *train* split**
+   (`data/all_rerendered_root/train`), which *is* present on the current node:
+   **49,346 episodes over 4,691 houses**, of which only **42 houses appear in
+   3D-CORE** and are excluded. This is the same corpus
+   `dfot_finetune_spoc.ckpt` was finetuned on, so **the train-vs-val asymmetry
+   described in earlier revisions of this section no longer applies.**
+
+   The corpus actually built is a reproducible sample of it: 2,000 trajectories
+   drawn with `--episode-seed 4242`, stride 8, ≤6 clips per trajectory →
+   **10,196 clips**. Scale is set by training throughput ([§10.6](#106-adaptation-throughput-and-what-it-costs)),
+   not by data availability.
+
+   `build_spoc_clips.py` auto-detects both on-disk layouts: the val trajectories'
+   `rgb/*.png` + `pose/*.npy` (`dirs`), and the train split's
+   `rgb_trajectory.mp4` + `all_poses.npz['poses']` (`rerendered`). Both are
+   240×240 and share the pose convention, so the two are interchangeable.
+3. **Residual asymmetry, in the strict direction.** We exclude the 42 3D-CORE
+   houses from SpMem's adaptation corpus. Whether `dfot_finetune_spoc.ckpt`
+   excluded them is unknown — it was trained on the full train split — so if
+   anything DFoT may have seen evaluation houses that SpMem is denied. Being
+   stricter than the baseline is the safe direction for a claim about SpMem.
+4. `data/spoc_trajectories_val` remains usable as a fallback corpus (135 houses,
+   66 overlapping 3D-CORE → 41 usable → 438 clips), but is no longer the default.
 
 ### 10.3 Adapting SpMem without patching its trainer
 
@@ -463,6 +473,29 @@ Using GT depth would give cleaner tracking maps at train time than the model can
 ever get at test time; using DA3 would mismatch the eval memory. Training and
 eval both build the memory from the same SPOC-finetuned VGGT.
 
+**The memory cloud is unprojected with the BENCHMARK intrinsics, not VGGT's.**
+`_inference_pcd` unprojects VGGT's depth using VGGT's own *estimated* intrinsics
+and corrects only metric scale with a scalar — and a scalar slides points along
+rays without changing their directions. On this benchmark VGGT estimates an
+88.4° anisotropic camera where the true one is 104.1° and near-isotropic, so the
+cloud carries the wrong field of view. Rendered through the benchmark camera it
+shrank into a 365×431 box inside the 480×480 band, covering 68% of it, and a
+self-render of the observed frame scored corr 0.71 / 18.0 dB.
+
+That is specifically fatal for SpMem, whose only conditioning signal is the
+tracking map. Unprojecting the *same* VGGT depth with the benchmark intrinsics
+(`export_spmem_inputs.memory_cloud_benchmark_K`, `--memory-intrinsics benchmark`,
+the default) gives band coverage 1.000 and corr 0.976–0.995 / 29–33 dB, measured
+across 6 obj_perm episodes. Depth is still exactly VGGT's prediction with the
+same scalar correction; only ray directions change, to the intrinsics the
+benchmark itself uses when back-projecting the scored depth. No privileged
+information enters, so fairness invariant 3 holds, and `wm.scene_pcd` is left
+untouched so Phase B inherits the baseline's geometry unchanged (invariant 1).
+
+Training and eval **must** use the same choice here — `build_spoc_clips.py` calls
+the same helper — or the model adapts to a differently-warped tracking map than
+it is later shown.
+
 ### 10.4 Environment split (as built)
 
 | | `3d-belief` | `spmem` |
@@ -484,7 +517,111 @@ merely convenient. Practical notes:
 * The repo's editable `vggt` install pointed at a deleted directory; VGGT is now
   vendored at `third_party/vggt`.
 
-### 10.5 Open blockers
+### 10.6 Adaptation throughput and what it costs
+
+Measured on 4×H100 80GB, batch 1/GPU, DeepSpeed ZeRO-2, bf16, gradient
+checkpointing, 49×480×720:
+
+| | value |
+|---|---|
+| step time | **~27 s** at effective batch 4 (4 GPUs × 1 × accum 1) |
+| memory | ~48 GB / GPU (so there is headroom to drop gradient checkpointing) |
+| SpMem's recipe | 8 GPUs × 8000 steps × effective batch 8 = **64,000 samples** |
+
+Reaching the recipe's 64,000-sample budget on 4 GPUs needs 16,000 steps at
+effective batch 4 — **~120 h**. Per-GPU batch is already 1, and the cost is set
+by the 17,550-token visual sequence (49 frames at 480×720), not by batch size, so
+"use a smaller batch" is not available as a lever. The real knobs are
+`GRAD_ACCUM` (effective batch, hence samples/step) and `GRAD_CKPT`.
+
+Consequence: **the finetune is sample-budget-limited, and the step count must be
+stated as a deviation from the recipe.** Whatever budget is chosen, record
+steps × effective batch and the resulting epochs over the corpus — the launcher
+prints all three at startup.
+
+Disk: every checkpoint writes a full **16 GB** transformer, so SpMem's 250-step
+cadence would need 512 GB over 8000 steps. `train_spmem_spoc.sh` defaults to
+`CKPT_STEPS=1000` with `CKPT_LIMIT=2`; the final `pipe.save_pretrained` (~25 GB)
+is what generation loads.
+
+### 10.6b The adaptation corpus does not match the eval motion profile — deliberately
+
+Measured on the built corpus vs the exported `obj_perm` chunks:
+
+| | net translation (start→end) | net yaw | tracking-map coverage at the scored frame |
+|---|---|---|---|
+| adaptation clips (SPOC `obj_nav` windows) | median **2.83 m** | median 66° | ~0.14 |
+| 3D-CORE `obj_perm` | **0.00 m** | **0.0°** | **1.00** |
+
+3D-CORE's camera path is a pure in-place rotation that returns to its start pose,
+so memory coverage is U-shaped (1.00 → 0.00 at the halfway point → 1.00 at the
+end) and the scored frame — `imagine_rgb[-1]` — sits at *full* coverage. The SPOC
+navigation clips instead walk ~2.8 m, so coverage decays monotonically to ~0.14
+by the last frame. The training and evaluation regimes therefore differ in
+exactly the place the metric reads.
+
+**This is left uncorrected on purpose.** A matched corpus is available — ~95,000
+rotation-dominated windows (cumulative path < 0.5 m, > 25° yaw) exist in the
+train split — but selecting clips *because* we measured the benchmark's motion
+profile is eval-informed corpus tuning, and `dfot_finetune_spoc.ckpt` got no such
+treatment: it was finetuned on the plain SPOC train split. Filtering here would
+buy SpMem an advantage the baseline never had and break the "differ only in the
+video generator" invariant ([§5](#5-fairness-protocol)).
+
+Record it as a limitation instead: both models are adapted on general SPOC
+navigation and evaluated on in-place rotation. If a motion-matched variant is
+ever reported, it must be labelled as such and paired with an equivalently
+re-tuned DFoT to stay comparable.
+
+### 10.7 Local patches to SpMem (`scripts/spmem/patches/`)
+
+All three are applied to `third_party/spmem`, which is gitignored, so they must be
+re-applied on a fresh node.
+
+| patch | why |
+|---|---|
+| `spmem_loader_timing.patch` | `from_pretrained_2d` rebuilt `model.state_dict()` twice per key — O(keys²) over 1518 keys. Hoists it and adds progress prints. |
+| `spmem_rasterizer_binsize.patch` | `render_pointcloud` set `bin_size=0`, forcing PyTorch3D's naive rasteriser: 457 ms/frame for a 268k-point cloud at 480×720. `bin_size=None` (binned) is **63 ms/frame, 7.3× faster**, and binning is an exact acceleration structure — mean abs diff 0.00000/255, max 2, from ties between splats at equal depth. End-to-end clip render 38 s → 7.6 s. Patching the one shared renderer keeps train and eval tracking maps identical. |
+| `spmem_validation_flag.patch` | The training loop hardcoded `global_step % 10 == 0`, ignoring the documented `--validation_epochs` and firing 800 times over an 8000-step run — each firing builds a full CogVideoX pipeline and generates video, costing more than the training it monitors. It also requires `Vid_target.mp4`/`Vid_source.mp4` per `--validation_dir`, which the adaptation clips do not carry. Now honours the flag; `0` disables. Monitor with `check_overfit.py` instead. |
+
+### 10.8 Node hazards that silently corrupt runs
+
+Three environment problems on this node produced failures whose symptoms pointed
+nowhere near their cause. `scripts/spmem/node_env.sh` centralises the fixes and
+every wrapper (`py3db`, `pyspmem`) sources it.
+
+1. **`~/.local` hijacks imports in both conda envs.**
+   `~/.local/lib/python3.10/site-packages` holds ~944 packages left by unrelated
+   agent runs, including `__editable__*.pth` finders for `pandas`, `dask` and
+   `xarray`. Those install meta-path hooks that capture the import name
+   *globally*, independent of `sys.path` order — so `import pandas` in either env
+   resolved to a random `pandas-dev` checkout on NFS. `pandas` is in the
+   metric-aggregation path (`scripts/calculate_metrics/*`), making this a
+   correctness issue rather than mere hygiene. It also makes `pip` treat those
+   packages as already-installed and skip them, which is how the first `spmem`
+   env came out missing `typing_extensions`, `requests`, `cv2`, `imageio`,
+   `numba`, `skimage`, `joblib` and `PIL` while appearing to install cleanly.
+   Fix: `PYTHONNOUSERSITE=1` everywhere.
+2. **~1,440 network interfaces wedge `accelerate launch`.**
+   veth/bridge devices from unrelated tooling mean torch.distributed's interface
+   auto-discovery enumerates them all over netlink; the launcher then hangs in
+   uninterruptible `D` state at `netlink_dump` before any rank spawns (and emits
+   `[c10d] The hostname of the client socket cannot be retrieved. err=-3`).
+   Training is single-node, so pin it: `NCCL_SOCKET_IFNAME=lo`,
+   `GLOO_SOCKET_IFNAME=lo`, `NCCL_IB_DISABLE=1`, explicit
+   `--main_process_ip 127.0.0.1` and a non-default port.
+3. **numpy 1.x/2.x ABI split.** `numba`, `scikit-image` and `torchao` pull numpy
+   2.x; downgrading numpy afterwards leaves those extensions compiled against the
+   wrong ABI, which surfaces much later as
+   `ValueError: All ufuncs must have type numpy.ufunc` from `scipy.special`.
+   Fix: `PIP_CONSTRAINT` pinning `numpy==1.26.4` for *every* resolution in
+   `spmem_setup_env.sh`, not a downgrade at the end.
+
+Also worth knowing: `accelerate launch` overrides `CUDA_VISIBLE_DEVICES` from its
+config's `gpu_ids`, so GPU selection must go through `GPU_IDS` in the launcher —
+setting `CUDA_VISIBLE_DEVICES` alone silently lands the job on the wrong card.
+
+### 10.9 Open blockers
 
 * **API keys are not set.** `wm_baselines/agent/vlm/object_detection.py:17` raises
   at *import* time without `GEMINI_API_KEY`, and the `obj_comp` recognition score

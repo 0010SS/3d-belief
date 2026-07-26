@@ -61,6 +61,36 @@ get_agent_config() {
             SAVE_NAME="spoc_obj_permanence_dfot_vggt"
             EPISODE_OVERRIDE="${REPO_ROOT}/data/3d-core/object_permanence"
             ;;
+        obj_comp_lyra2_vggt)
+            SCRIPT_FILE="obj_comp/spoc_obj_completion_lyra2_vggt_workspace.py"
+            SAVE_NAME="spoc_obj_completion_lyra2_vggt"
+            EPISODE_OVERRIDE="${REPO_ROOT}/data/3d-core/object_completion"
+            ;;
+        room_comp_lyra2_vggt)
+            SCRIPT_FILE="room_comp/spoc_room_completion_lyra2_vggt_workspace.py"
+            SAVE_NAME="spoc_room_completion_lyra2_vggt"
+            EPISODE_OVERRIDE="${REPO_ROOT}/data/3d-core/room_completion"
+            ;;
+        obj_perm_lyra2_vggt)
+            SCRIPT_FILE="obj_perm/spoc_obj_permanence_lyra2_vggt_workspace.py"
+            SAVE_NAME="spoc_obj_permanence_lyra2_vggt"
+            EPISODE_OVERRIDE="${REPO_ROOT}/data/3d-core/object_permanence"
+            ;;
+        obj_comp_spmem_vggt)
+            SCRIPT_FILE="obj_comp/spoc_obj_completion_spmem_vggt_workspace.py"
+            SAVE_NAME="spoc_obj_completion_spmem_vggt"
+            EPISODE_OVERRIDE="${REPO_ROOT}/data/3d-core/object_completion"
+            ;;
+        room_comp_spmem_vggt)
+            SCRIPT_FILE="room_comp/spoc_room_completion_spmem_vggt_workspace.py"
+            SAVE_NAME="spoc_room_completion_spmem_vggt"
+            EPISODE_OVERRIDE="${REPO_ROOT}/data/3d-core/room_completion"
+            ;;
+        obj_perm_spmem_vggt)
+            SCRIPT_FILE="obj_perm/spoc_obj_permanence_spmem_vggt_workspace.py"
+            SAVE_NAME="spoc_obj_permanence_spmem_vggt"
+            EPISODE_OVERRIDE="${REPO_ROOT}/data/3d-core/object_permanence"
+            ;;
         *)
             echo "ERROR: Unknown agent '${agent}'."
             echo
@@ -80,6 +110,12 @@ print_usage() {
     echo "  obj_comp_dfot_vggt       Object completion (DFoT-VGGT)"
     echo "  room_comp_dfot_vggt      Room completion (DFoT-VGGT)"
     echo "  obj_perm_dfot_vggt       Object permanence (DFoT-VGGT)"
+    echo "  obj_comp_lyra2_vggt      Object completion (Lyra2-VGGT, cached generations)"
+    echo "  room_comp_lyra2_vggt     Room completion (Lyra2-VGGT, cached generations)"
+    echo "  obj_perm_lyra2_vggt      Object permanence (Lyra2-VGGT, cached generations)"
+    echo "  obj_comp_spmem_vggt      Object completion (SpMem-VGGT, cached generations)"
+    echo "  room_comp_spmem_vggt     Room completion (SpMem-VGGT, cached generations)"
+    echo "  obj_perm_spmem_vggt      Object permanence (SpMem-VGGT, cached generations)"
     echo
     echo "Extra Hydra overrides can be appended after the agent argument."
 }

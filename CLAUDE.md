@@ -4,6 +4,14 @@ Context for an agent picking up this work (e.g. on a fresh 5090 or H100 node).
 Read this and [`SPMEM.md`](SPMEM.md) before touching anything. `SPMEM.md` is the
 design doc + fairness protocol; this file is the operational cheat-sheet.
 
+> ## READ FIRST: [`scripts/spmem/USER_INSTRUCTIONS.md`](scripts/spmem/USER_INSTRUCTIONS.md)
+> Standing operator instructions. The ones that bite hardest:
+> **GPUs 0–3 only**; only `splat_belief` training jobs may ever be killed;
+> **notify the operator when the full finetune starts**; adapt SpMem exactly the
+> way DFoT was adapted (no eval-informed corpus filtering); and **keep the disk
+> clean** — the volume runs ~99% full, so run `scripts/spmem/cleanup_disk.sh`
+> after any stage that writes tens of GB.
+
 ## Goal
 
 Add **SpMem** ("Video World Models with Long-term Spatial Memory", NeurIPS 2025,
@@ -43,10 +51,16 @@ observed RGB frame.
 
 - Repo root: this directory. `origin` = `github.com/3D-Belief/3d-belief` (public).
   Working branch: **`spmem-integration`**.
-- `data/` and `checkpoints/` are **symlinks** into a shared dev tree
-  (`/scratch/tshu2/yyin34/projects/structured_3d_belief/3d-belief-dev`). Key ones:
+- **All node-specific paths live in one file: `scripts/spmem/node_env.sh`.** Every
+  script and wrapper sources it, so moving nodes means editing that file only.
+  On the current 8×H100 node it points at
+  `/home/ubuntu/jhu-tianmin/{zwen19/3d-belief, miniconda3}`.
+- `data/` and `checkpoints/` are **symlinks**; on this node into
+  `/home/ubuntu/jhu-tianmin/yyin34/3d-belief/{data,checkpoints}`. Key ones:
   `data/3d-core/{object_completion,room_completion,object_permanence}`,
-  `data/spoc_trajectories_val`, `checkpoints/{vggt_spoc.pt,dfot_finetune_spoc.ckpt}`.
+  `data/all_rerendered_root/train` (the SPOC train split — the adaptation corpus,
+  see SPMEM.md §10.2), `data/spoc_trajectories_val`,
+  `checkpoints/{vggt_spoc.pt,dfot_finetune_spoc.ckpt}`.
 - **Gitignored, must be recreated on a new node** (see setup below):
   `third_party/spmem` (SpMem clone + ~47 GB weights), `third_party/vggt`,
   `third_party/hf_cache`, `outputs/`, `logs/`.
@@ -54,26 +68,40 @@ observed RGB frame.
 ## Setup on a fresh node
 
 ```bash
-# 1. clone SpMem (+ its Depth-Anything-3 submodule) and vendor VGGT
+# 0. point node_env.sh at this node's repo root / conda base / CUDA, then:
 git clone --recursive https://github.com/spmem/spmem.git third_party/spmem
 git clone --depth 1 https://github.com/facebookresearch/vggt.git third_party/vggt
 <3d-belief-python> -m pip install -e third_party/vggt --no-deps   # editable, no deps
 
-# 2. apply the SpMem loader patch (removes an O(keys^2) state_dict rebuild)
-git -C third_party/spmem apply ../../scripts/spmem/patches/spmem_loader_timing.patch
+# 1. apply ALL THREE SpMem patches (see SPMEM.md §10.7 for what each fixes)
+for p in scripts/spmem/patches/*.patch; do
+  git -C third_party/spmem apply "../../$p" || echo "FAILED: $p"
+done
 
-# 3. build the `spmem` conda env  (adjust CUDA for the GPU — see the note below)
+# 2. build the `spmem` conda env
 bash scripts/spmem_setup_env.sh
 
-# 4. download SpMem weights (spmem_ckpt ~25 GB, Qwen2.5-VL-7B, DA3NESTED-GIANT-LARGE)
+# 3. download SpMem weights (spmem_ckpt ~25 GB, Qwen2.5-VL-7B, DA3NESTED-GIANT-LARGE)
 bash scripts/spmem_download_weights.sh
+
+# 4. gate: pose/intrinsics/letterbox correctness. MUST pass before trusting output.
+scripts/spmem/py3db  scripts/spmem/export_spmem_inputs.py --task obj_perm --episodes 4
+scripts/spmem/pyspmem scripts/spmem/validate_conventions.py \
+  --npz outputs/spmem_inputs/obj_perm/*/step_000.npz
+# expect: band_coverage 1.000, corr 0.97-0.99, PSNR ~30 dB, best shift (0,0)
 ```
 
-> **5090 / Blackwell note:** `scripts/spmem_setup_env.sh` pins `cu126`, which has
-> **no `sm_120` kernels** — a 5090 needs **CUDA 12.8+**. On Blackwell, rebuild the
-> env with torch `cu128` and build PyTorch3D with
-> `TORCH_CUDA_ARCH_LIST="9.0;12.0"` (covers H100 sm_90 + 5090 sm_120). On H100 the
-> cu126 env works as-is.
+> **CUDA / arch note:** the env is built for `cu128` to match this node's system
+> nvcc 12.8, and PyTorch3D compiles from source against `CUDA_HOME`, so the
+> toolkit and torch build must agree. `TORCH_CUDA_ARCH_LIST="8.0;8.9;9.0"` covers
+> A100/L40S/H100; add `12.0` for Blackwell (5090), which needs cu128 — cu126 has
+> no `sm_120` kernels.
+
+> **Two hazards on this node will silently break things** — both handled by
+> `node_env.sh`, do not remove: `PYTHONNOUSERSITE=1` (`~/.local` hijacks
+> `pandas`/`dask`/`xarray` imports in *both* envs and makes pip skip deps), and
+> loopback pinning for NCCL/Gloo (~1,440 veth interfaces wedge `accelerate
+> launch` in D state at `netlink_dump`). Full detail in SPMEM.md §10.8.
 
 ## Memory + attention gotchas (already fixed — do not re-break)
 

@@ -96,6 +96,19 @@ def build_vggt_only_model(camera: Camera, vggt_ckpt: str):
         def _build_dfot_model(self):  # noqa: D102 - generation happens in Phase A1
             self.dfot_model = type("_Stub", (), {"algo": _IdentityAlgo()})()
 
+        def _make_pcd_from_pointmap(self, *args, **kwargs):
+            """Stash the scaled depth + preprocessed image on the way past.
+
+            ``_inference_pcd`` already computes both and hands them to this
+            method, so capturing them here lets ``memory_cloud_benchmark_K``
+            rebuild the cloud without a second VGGT forward pass. The returned
+            pcd is untouched, so ``scene_pcd`` — and therefore everything Phase B
+            inherits — is byte-identical to the baseline's.
+            """
+            self._last_depth = kwargs.get("depth_map", None)
+            self._last_image = kwargs.get("image", None)
+            return super()._make_pcd_from_pointmap(*args, **kwargs)
+
     occ = dict(resolution=0.1, obstacle_height_thresh=-0.85, ceiling_height=1.5,
                max_range=3.0, flip_y=True)
     belief_occ = dict(resolution=0.1, obstacle_height_thresh=-0.12,
@@ -111,6 +124,66 @@ def build_vggt_only_model(camera: Camera, vggt_ckpt: str):
         dfot_model_image_size=256,
         vggt_model_checkpoint=vggt_ckpt,
     )
+
+
+def memory_cloud_benchmark_K(wm, camera: Camera):
+    """Memory cloud for SpMem's tracking maps, in the BENCHMARK camera's geometry.
+
+    Why this exists
+    ---------------
+    ``_inference_pcd`` unprojects VGGT's depth with VGGT's *own estimated*
+    intrinsics and corrects only the metric scale with a scalar
+    (dfot_vggt_model.py:475-495). A scalar slides points along VGGT's rays; it
+    cannot change their directions. On this benchmark VGGT estimates a 88.4-deg,
+    anisotropic camera (fx 266.1 / fy 222.4 at 518x518) where the true camera is
+    104.1 deg and near-isotropic (202.0 / 199.4), so the cloud carries the wrong
+    FOV. Rendered through the benchmark camera it shrinks to a 365x431 box inside
+    the 480x480 band and fills only 68% of pixels: a self-render of the observed
+    frame scores corr 0.71 / 18.0 dB instead of reproducing it.
+
+    That is fatal for SpMem specifically, because the tracking maps are its
+    conditioning signal and must line up with the observed frame and the query
+    poses. Unprojecting the *same* VGGT depth with the benchmark intrinsics
+    instead gives fill 1.000 and corr 0.993 / 30.9 dB.
+
+    Depth is still exactly VGGT's prediction, with the same scalar metric
+    correction. Only the ray directions change — to the intrinsics the benchmark
+    itself uses when it back-projects the scored depth
+    (spoc_obj_completion_task_manager.py:502). No privileged information is
+    introduced, so SPMEM.md fairness invariant 3 still holds.
+
+    This affects the generator's input only. ``wm.scene_pcd`` is left alone, so
+    the geometry and metric path Phase B inherits stays identical to the
+    DFoT-VGGT row (invariant 1).
+    """
+    depth = getattr(wm, "_last_depth", None)
+    image = getattr(wm, "_last_image", None)
+    if depth is None or image is None:
+        raise RuntimeError(
+            "VGGT depth/image were not captured — call wm.update_observation() "
+            "first, and check that _VGGTOnly._make_pcd_from_pointmap still "
+            "receives depth_map/image as keyword arguments.")
+
+    dm = depth.detach().float().cpu().numpy() if hasattr(depth, "detach") else np.asarray(depth)
+    im = image.detach().float().cpu().numpy() if hasattr(image, "detach") else np.asarray(image)
+    dm = dm[0] if dm.ndim == 4 else dm            # (H,W,1) or (H,W)
+    z = dm[..., 0] if dm.ndim == 3 else dm        # (H,W)
+    im = im[0] if im.ndim == 4 else im            # (3,H,W)
+    rgb = np.transpose(im, (1, 2, 0))             # (H,W,3), already in [0,1]
+
+    H, W = z.shape
+    s = W / float(camera.w)
+    K = camera.intrinsics.astype(np.float64)
+    fx, fy = K[0, 0] * s, K[1, 1] * s
+    cx, cy = K[0, 2] * s, K[1, 2] * s
+
+    uu, vv = np.meshgrid(np.arange(W, dtype=np.float64),
+                         np.arange(H, dtype=np.float64))
+    pts = np.stack([(uu - cx) / fx * z, (vv - cy) / fy * z, z], -1).reshape(-1, 3)
+    cols = rgb.reshape(-1, 3)
+
+    keep = np.isfinite(pts).all(1) & (pts[:, 2] > 1e-6)
+    return pts[keep].astype(np.float32), np.clip(cols[keep], 0.0, 1.0).astype(np.float32)
 
 
 def select_key_poses(render_poses: np.ndarray, num_key_frames: int = NUM_KEY_FRAMES):
@@ -149,6 +222,19 @@ def main():
     ap.add_argument("--episode-list", type=Path, default=None,
                     help="json file with an explicit list of episode indices")
     ap.add_argument("--skip-existing", action="store_true", default=True)
+    # obj_perm subsamples its 473 episodes down to `episode_sample_count` with
+    # `episode_sample_seed` (spoc_obj_permanence_task_manager.py:61-74). Phase B
+    # must sample the SAME subset or the observed frames will not be in this
+    # export's hash index. Both default to the standardised 4242 (SPMEM.md 10.5)
+    # rather than the task manager's fallback of 42.
+    ap.add_argument("--episode-sample-seed", type=int, default=4242)
+    ap.add_argument("--episode-sample-count", type=int, default=200)
+    # `benchmark` unprojects VGGT's depth with the benchmark intrinsics so the
+    # tracking maps line up with the observed frame (self-render corr 0.993 vs
+    # 0.71). `vggt` reproduces the baseline's cloud and exists only as an
+    # ablation. See memory_cloud_benchmark_K.
+    ap.add_argument("--memory-intrinsics", choices=["benchmark", "vggt"],
+                    default="benchmark")
     args = ap.parse_args()
 
     import importlib
@@ -162,6 +248,8 @@ def main():
         "num_steps": None,
         "occupancy_resolution": 0.1,
         "occupancy_obstacle_height_thresh": -0.12,
+        "episode_sample_seed": args.episode_sample_seed,
+        "episode_sample_count": args.episode_sample_count,
     })
 
     camera = Camera(**CAMERA_KW)
@@ -210,10 +298,16 @@ def main():
             key_idx, n_pad = select_key_poses(rel)
             key_poses = rel[key_idx]
 
-            pcd = wm.scene_pcd
-            pts = np.asarray(pcd.points, dtype=np.float32)
-            cols = np.asarray(pcd.colors, dtype=np.float32) if pcd.has_colors() \
-                else np.zeros_like(pts)
+            if args.memory_intrinsics == "benchmark":
+                pts, cols = memory_cloud_benchmark_K(wm, camera)
+            else:
+                # Ablation only: the cloud carries VGGT's estimated FOV, so
+                # tracking maps are shrunken/anisotropic. See
+                # memory_cloud_benchmark_K for the measurements.
+                pcd = wm.scene_pcd
+                pts = np.asarray(pcd.points, dtype=np.float32)
+                cols = np.asarray(pcd.colors, dtype=np.float32) if pcd.has_colors() \
+                    else np.zeros_like(pts)
 
             np.savez_compressed(
                 npz_path,
