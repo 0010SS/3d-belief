@@ -33,10 +33,19 @@ class SpocObjPermanenceDFoTVGGTWorkspace(BaseWorkspace):
         print(f"Loaded {len(self.task_manager.episodes)} episodes from {self.task_manager.episode_root}")
         self.task_manager.set_camera(self.agent.camera)
 
+        # Optional episode filtering via env var, e.g. WM_BASELINES_EPISODE_INDICES="0,1,2"
+        _ep_filter_env = os.environ.get("WM_BASELINES_EPISODE_INDICES", "").strip()
+        episode_filter = ({int(x) for x in _ep_filter_env.split(",") if x.strip()}
+                          if _ep_filter_env else None)
+        if episode_filter is not None:
+            print(f"[episode filter] Restricting to indices: {sorted(episode_filter)}")
+
         for ep_idx, _ in enumerate(self.task_manager.episodes):
+            if episode_filter is not None and ep_idx not in episode_filter:
+                continue
             ep_save_path = None
             try:
-                self.env_interface.reset()
+                self.env_interface.reset(idx=ep_idx)
                 self.agent.reset()
                 print(
                     f"Starting episode {ep_idx}/{len(self.task_manager.episodes)}: "

@@ -1,0 +1,48 @@
+diff --git a/models/cogvideox_tracking_ref.py b/models/cogvideox_tracking_ref.py
+index 1182cf0..2b23e96 100755
+--- a/models/cogvideox_tracking_ref.py
++++ b/models/cogvideox_tracking_ref.py
+@@ -602,8 +602,10 @@ class CogVideoXTransformer3DModelTrackingRef(CogVideoXTransformer3DModel, ModelM
+     ):
+         if subfolder is not None:
+             pretrained_model_path = os.path.join(pretrained_model_path, subfolder)
++        import time as _T
++        _t_start = _T.time()
+         print(
+-            f"loaded 3D transformer's pretrained weights from {pretrained_model_path} ..."
++            f"loaded 3D transformer's pretrained weights from {pretrained_model_path} ...", flush=True
+         )
+ 
+         config_file = os.path.join(pretrained_model_path, 'config.json')
+@@ -615,6 +617,7 @@ class CogVideoXTransformer3DModelTrackingRef(CogVideoXTransformer3DModel, ModelM
+         from diffusers.utils import WEIGHTS_NAME
+ 
+         model = cls.from_config(config)
++        print(f'    [load] from_config {_T.time()-_t_start:.1f}s', flush=True)
+         model_file = os.path.join(pretrained_model_path, WEIGHTS_NAME)
+         model_file_safetensors = model_file.replace(".bin", ".safetensors")
+         if os.path.exists(model_file):
+@@ -676,18 +679,19 @@ class CogVideoXTransformer3DModelTrackingRef(CogVideoXTransformer3DModel, ModelM
+                         'patch_embed.proj.weight'
+                     ]
+ 
++        print(f'    [load] state_dict read {_T.time()-_t_start:.1f}s ({len(state_dict)} keys)', flush=True)
++        _msd = model.state_dict()  # hoisted: was rebuilt twice per key (O(keys^2))
+         tmp_state_dict = {}
+         for key in state_dict:
+-            if (
+-                key in model.state_dict().keys()
+-                and model.state_dict()[key].size() == state_dict[key].size()
+-            ):
++            if key in _msd and _msd[key].size() == state_dict[key].size():
+                 tmp_state_dict[key] = state_dict[key]
+             else:
+                 print(key, "Size don't match, skip")
+         state_dict = tmp_state_dict
++        print(f'    [load] key-match loop done {_T.time()-_t_start:.1f}s', flush=True)
+ 
+         m, u = model.load_state_dict(state_dict, strict=False)
++        print(f'    [load] load_state_dict done {_T.time()-_t_start:.1f}s', flush=True)
+         print(f"### missing keys: {len(m)}; \n### unexpected keys: {len(u)};")
+         print(m)
+ 

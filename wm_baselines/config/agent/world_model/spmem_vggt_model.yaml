@@ -1,0 +1,52 @@
+defaults:
+  - _self_
+
+_target_: wm_baselines.world_model.spmem_vggt_model.SpMemReplayModel
+
+name: spmem_vggt_model
+
+# Cached SpMem generations (Phase A1) and the exported inputs used to index
+# them by observed-frame hash (Phase A0). See SPMEM.md §4.2.
+spmem_cache_dir: outputs/spmem_gen/obj_comp
+spmem_inputs_dir: outputs/spmem_inputs/obj_comp
+# Refuse to fabricate frames for un-generated steps; a silent fallback would
+# quietly corrupt the metrics.
+strict: true
+
+camera:
+  _target_: wm_baselines.agent.perception.camera.Camera
+  h: 240
+  w: 240
+  fx: 256
+  fy: 256
+  cx: 120
+  cy: 120
+  near: 0.1
+  far: 10.0
+
+# Generation happens offline in the `spmem` env, so no DFoT checkpoint is loaded.
+dfot_model_checkpoint: null
+dfot_repo_path: null
+
+# Same SPOC-finetuned VGGT the DFoT-VGGT baseline uses — this is what keeps the
+# geometry/metric path identical between the two rows.
+vggt_model_checkpoint: ${paths.checkpoints.vggt}
+
+# Copied verbatim from dfot_vggt_model.yaml so occupancy thresholds match.
+obs_occupancy:
+  _target_: wm_baselines.agent.perception.occupancy.OccupancyMap
+  resolution: 0.1
+  obstacle_height_thresh: -0.85
+  ceiling_height: 1.5
+  flip_y: true
+  max_range: 3.0
+
+belief_occupancy:
+  _target_: wm_baselines.agent.perception.occupancy.OccupancyMap
+  resolution: 0.1
+  obstacle_height_thresh: -0.12
+  ceiling_height: 1.0
+  max_range: 3.0
+
+adjacent_angle: 0.523599  # 30 degrees
+adjacent_distance: 1.0  # meters

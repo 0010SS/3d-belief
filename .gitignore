@@ -111,3 +111,9 @@ archive/
 
 
 wm_baselines/output_*/
+
+# SpMem integration: external clones + downloaded weights (see SPMEM.md setup)
+third_party/spmem/
+third_party/vggt/
+third_party/hf_cache/
+logs/
