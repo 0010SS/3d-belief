@@ -1,0 +1,134 @@
+# CLAUDE.md — SpMem on 3D-CORE
+
+Context for an agent picking up this work (e.g. on a fresh 5090 or H100 node).
+Read this and [`SPMEM.md`](SPMEM.md) before touching anything. `SPMEM.md` is the
+design doc + fairness protocol; this file is the operational cheat-sheet.
+
+## Goal
+
+Add **SpMem** ("Video World Models with Long-term Spatial Memory", NeurIPS 2025,
+https://github.com/spmem/spmem) as a **generative-scene-reconstruction baseline**
+on the **3D-CORE** benchmark, producing rows comparable to `RESULTS.md`. The
+deliverable is a *fair* SpMem-vs-DFoT-VGGT comparison: first zero-shot, then
+after adapting SpMem on SPOC.
+
+"Fair" = SpMem and the DFoT-VGGT baseline differ **only** in the video
+generator. Everything downstream (VGGT depth lift, geometry, occupancy/BEV/IoU
+metrics) is shared code.
+
+## Architecture: two phases, two conda envs (they are dependency-incompatible)
+
+3D-CORE is **open-loop** (the world model's output never changes which
+observation comes next), so generation is lifted out of the rollout:
+
+- **Phase A — generation** (`spmem` env): build the VGGT memory point cloud +
+  camera path per episode/step, render tracking maps (PyTorch3D), run CogVideoX
+  to produce frames, cache them to `outputs/spmem_gen/<tag>/<task>/...`.
+- **Phase B — eval** (`3d-belief` env): `SpMemReplayModel` loads the cached
+  frames and runs the **unmodified** 3D-CORE rollout + metric code.
+
+`SpMemReplayModel` (`wm_baselines/world_model/spmem_vggt_model.py`) subclasses
+`DFoTVGGTModel` and overrides exactly one method,
+`_predict_key_video_autoregressive` (loads cached frames instead of running
+DFoT). The VGGT lift and metric path are inherited unchanged — this is the core
+fairness property. Steps are matched to cached generations by SHA-hashing the
+observed RGB frame.
+
+| | `3d-belief` env | `spmem` env |
+|---|---|---|
+| holds | AI2-THOR, VGGT, metrics, Phase B | PyTorch3D, CogVideoX/SpMem, Phase A |
+| torch | 2.10.0+cu128 | 2.7.1+cu126 |
+
+## Repo / data / checkpoints
+
+- Repo root: this directory. `origin` = `github.com/3D-Belief/3d-belief` (public).
+  Working branch: **`spmem-integration`**.
+- `data/` and `checkpoints/` are **symlinks** into a shared dev tree
+  (`/scratch/tshu2/yyin34/projects/structured_3d_belief/3d-belief-dev`). Key ones:
+  `data/3d-core/{object_completion,room_completion,object_permanence}`,
+  `data/spoc_trajectories_val`, `checkpoints/{vggt_spoc.pt,dfot_finetune_spoc.ckpt}`.
+- **Gitignored, must be recreated on a new node** (see setup below):
+  `third_party/spmem` (SpMem clone + ~47 GB weights), `third_party/vggt`,
+  `third_party/hf_cache`, `outputs/`, `logs/`.
+
+## Setup on a fresh node
+
+```bash
+# 1. clone SpMem (+ its Depth-Anything-3 submodule) and vendor VGGT
+git clone --recursive https://github.com/spmem/spmem.git third_party/spmem
+git clone --depth 1 https://github.com/facebookresearch/vggt.git third_party/vggt
+<3d-belief-python> -m pip install -e third_party/vggt --no-deps   # editable, no deps
+
+# 2. apply the SpMem loader patch (removes an O(keys^2) state_dict rebuild)
+git -C third_party/spmem apply ../../scripts/spmem/patches/spmem_loader_timing.patch
+
+# 3. build the `spmem` conda env  (adjust CUDA for the GPU — see the note below)
+bash scripts/spmem_setup_env.sh
+
+# 4. download SpMem weights (spmem_ckpt ~25 GB, Qwen2.5-VL-7B, DA3NESTED-GIANT-LARGE)
+bash scripts/spmem_download_weights.sh
+```
+
+> **5090 / Blackwell note:** `scripts/spmem_setup_env.sh` pins `cu126`, which has
+> **no `sm_120` kernels** — a 5090 needs **CUDA 12.8+**. On Blackwell, rebuild the
+> env with torch `cu128` and build PyTorch3D with
+> `TORCH_CUDA_ARCH_LIST="9.0;12.0"` (covers H100 sm_90 + 5090 sm_120). On H100 the
+> cu126 env works as-is.
+
+## Memory + attention gotchas (already fixed — do not re-break)
+
+- The full pipeline (CogVideoX-5B + T5 + 49-frame VAE encode) needs **~80 GB**
+  for the native path (OOMs on a 44 GB L40S). `run_spmem_generation.py` supports
+  `SPMEM_OFFLOAD=1` (default) → `enable_model_cpu_offload()` to fit ~44 GB; set
+  `SPMEM_OFFLOAD=0` on an 80 GB GPU for speed.
+- Loading the 5B model + T5 needs **>48 GB CPU RAM** — request **≥160 GB**.
+- **Do NOT** call `enable_xformers_memory_efficient_attention()` — it replaces
+  CogVideoX's attention processor and breaks the text/visual token split
+  (226-vs-17550 shape error). CogVideoX uses efficient SDPA natively.
+- The manual `pipe.vae.encode()` in `_generate` bypasses the offload hook, so it
+  explicitly moves the VAE to GPU first — keep that.
+
+## Key scripts (`scripts/spmem/`)
+
+| script | env | what |
+|---|---|---|
+| `export_spmem_inputs.py` | 3d-belief | Phase A0: VGGT memory + camera path per episode/step → `outputs/spmem_inputs/<task>/` |
+| `run_spmem_generation.py` | spmem | Phase A1: tracking render + CogVideoX → cached keyframes |
+| `spmem_vggt_model.py` (in `wm_baselines/world_model/`) | 3d-belief | Phase B replay model |
+| `validate_conventions.py` | spmem | pose/letterbox correctness gate (already passed visually) |
+| `build_spoc_clips.py` / `render_spoc_clips.py` | 3d-belief / spmem | adaptation corpus (contamination-guarded) |
+| `check_overfit.py` | spmem | single-scene overfit visual gate before full finetune |
+| `full_pipeline.sh` | both | run gen → eval → overfit finetune in ONE session |
+| `make_comparison_table.py` | 3d-belief | RESULTS.md-style table with per-row episode counts |
+| `py3db` | — | wrapper: runs the 3d-belief python with the right `LD_LIBRARY_PATH` (open3d needs libGL) |
+
+## Running it
+
+- `slurm/*.sbatch` are the batch jobs; `scripts/spmem/full_pipeline.sh` runs
+  everything on one interactive/held node.
+- **obj_perm needs NO API keys** (geometric occupancy metric + local
+  SigLIP/LPIPS) — it's the first achievable comparison. **obj_comp** (the
+  RESULTS.md headline) and **room_comp** need `GEMINI_API_KEY` (segmentation) +
+  `OPENAI_API_KEY` (`gpt-5-mini` recognition) in the metric path.
+- Seed **4242** everywhere (RESULTS.md value; the rollout scripts default to 42).
+
+## Fairness invariants — do not violate
+
+1. `SpMemReplayModel` overrides only the generator; geometry + metrics inherited.
+2. Adaptation corpus excludes every house appearing in 3D-CORE (asserted in
+   `build_spoc_clips.py`). 66/135 val houses overlap — the clean set is 41
+   houses / 438 clips.
+3. Memory point cloud comes from the SPOC-finetuned VGGT — same geometry the
+   baseline gets, not GT depth, not DA3.
+4. SpMem and DFoT rows run on the identical episode subset + seed.
+5. `dfot_finetune_spoc.ckpt` was tuned on the full SPOC train split; we adapt
+   SpMem on contamination-free SPOC *val* trajectories — a documented asymmetry
+   (see `SPMEM.md` §10.2).
+
+## Status / next steps
+
+See `outputs/SPMEM_RUN_STATE.md` (regenerated per run). As of handoff: pipeline
+built + fixed end-to-end; convention gate passed visually; the memory/attention
+bugs above are resolved. Not yet done: a completed generation run and the eval
+numbers (was blocked on GPU queue latency), and the SPOC finetune. On a
+dedicated node these run via `full_pipeline.sh`.
