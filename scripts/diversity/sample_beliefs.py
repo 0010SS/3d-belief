@@ -16,8 +16,16 @@ episode we:
      same isolation pattern `_imagine_in_place`/`_imagine_along_path`
      (belief_3d_model.py:508,591) use via `copy.deepcopy(self.imagination_model)`,
      so K draws cannot contaminate each other.
-  3. Voxel-downsample (2 cm) `augmented_gaussians.means` (the full belief:
-     observed context + imagined target) and dump it.
+  3. Dump `augmented_gaussians` (the full belief: observed context +
+     imagined target) RAW -- means, per-point opacity, and per-point
+     max-axis length (sqrt of the largest covariance eigenvalue) -- so
+     Task F can apply/vary an opacity+scale filter offline, entirely on
+     CPU, without a GPU rerun. An earlier version of this script baked in
+     a fixed filter (opacity>1e-3, then voxel-downsampled to 2cm) before
+     dumping; that couldn't be revisited without re-sampling, and review
+     found the fixed thresholds needed revisiting more than once (see
+     task-E2-report.md). GT clouds are still voxel-downsampled (2cm) since
+     they have no opacity/scale semantics and are 10-20x larger.
   4. Back-project the GT scene from RAW depth/pose files SPOC ships per frame
      (`depth/frame_%04d_raw.npy`, `pose/frame_%04d_pose.npy`) for every frame
      the model did not observe -- i.e. every frame except kf0 itself (kf1/kf2
@@ -310,20 +318,54 @@ def sample_episode_beliefs(
         elapsed = time.time() - started
 
         gaussians = model_copy.model.augmented_gaussians
-        points = gaussians.means[0].detach().float().cpu().numpy()
-        points_down = voxel_downsample(points)
+        means = gaussians.means[0].detach().float()
+        opacities = gaussians.opacities[0].detach().float()
+        covariances = gaussians.covariances[0].detach().float()
+        # Largest eigenvalue of the 3x3 covariance == squared max-axis length
+        # -- the same quantity belief_3d_model.py:_extract_inc_pcd filters on
+        # (occupancy_max_scale_m) to drop "oversize uncertainty blob" gaussians.
+        # Symmetrize + CPU fallback mirrors belief_3d_model.py:export_scene's
+        # comment ("Symmetrize and run on CPU to avoid flaky cusolver batched
+        # eigvalsh") -- confirmed necessary here too: an unsymmetrized batched
+        # GPU eigvalsh over the full ~32k-gaussian set raised, and the naive
+        # try/except (fall back to all-NaN) silently zeroed the entire dump.
+        covs_sym = 0.5 * (covariances + covariances.transpose(-1, -2))
+        try:
+            eig_max = torch.linalg.eigvalsh(covs_sym)[..., -1]
+        except Exception:
+            eig_max = torch.linalg.eigvalsh(covs_sym.detach().cpu())[..., -1].to(covs_sym.device)
+        max_axis = torch.sqrt(eig_max.clamp_min(0))
+
+        # Sanity-only filter (NaN/Inf), NOT an opacity/scale threshold: Task F
+        # re-filters offline (opacity/scale thresholds, occupancy_max_range_m
+        # decisions, etc.) from the per-point metadata dumped below, so a
+        # GPU rerun is never needed to change the filter recipe. See
+        # task-E2-report.md for why baking a fixed opacity+scale+range filter
+        # in here (as an earlier version of this script did) was wrong: it
+        # can't be revisited without re-running the model.
+        finite = (
+            torch.isfinite(means).all(dim=-1)
+            & torch.isfinite(opacities)
+            & torch.isfinite(max_axis)
+        )
+        points = means[finite].cpu().numpy()
+        point_opacity = opacities[finite].cpu().numpy()
+        point_max_axis_m = max_axis[finite].cpu().numpy()
 
         hyp_dir.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(pcd_path, points=points_down)
+        np.savez_compressed(
+            pcd_path, points=points, opacity=point_opacity, max_axis_m=point_max_axis_m,
+        )
 
         hyp_records.append({
             "k": k, "seed": seed, "elapsed_sec": elapsed,
-            "n_points_raw": int(points.shape[0]), "n_points_voxel": int(points_down.shape[0]),
+            "n_points_raw": int(means.shape[0]), "n_points_dumped": int(points.shape[0]),
         })
         timings.append(elapsed)
-        print(f"    hyp_{k:02d} seed={seed}: {elapsed:.2f}s, {points.shape[0]} -> {points_down.shape[0]} pts")
+        print(f"    hyp_{k:02d} seed={seed}: {elapsed:.2f}s, {means.shape[0]} raw -> {points.shape[0]} dumped "
+              f"(opacity + max_axis_m included; no opacity/scale/range filter applied here)")
 
-        del model_copy, gaussians, points
+        del model_copy, gaussians, means, opacities, covariances
         release_cuda_memory()
 
     scene_dir = Path(dataset.scene_path_list[episode.scene_idx])
