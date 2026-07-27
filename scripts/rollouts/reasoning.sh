@@ -23,6 +23,13 @@ CONDA_ENV="3d-belief"
 # Environment variables (kept from original script)
 export XFORMERS_DISABLED=1
 export PYTHONUNBUFFERED=1
+# ~/.local/lib/python3.10/site-packages on this node holds ~944 packages left by
+# unrelated jobs, including __editable__*.pth finders that hijack pandas / dask /
+# xarray imports globally. Without this, `hydra` and `pandas` resolve out of
+# ~/.local rather than the conda env — and pandas sits in the metric-aggregation
+# path, so this is a correctness issue for the published rows, not just hygiene.
+# Verified: the 3d-belief env imports everything these workspaces need on its own.
+export PYTHONNOUSERSITE=1
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export OBJAVERSE_DATA_DIR="data/2023_07_28"
 export OBJAVERSE_HOUSES_DIR="data/houses_2023_07_28"

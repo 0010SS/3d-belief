@@ -39,6 +39,7 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LYRA2_ROOT = REPO_ROOT / "third_party/lyra/Lyra-2"
 SCRIPTS = REPO_ROOT / "scripts" / "lyra"
+BLOCK_H = 480   # one visualization grid block == the generation height
 DATASET_NAME = "spoc_3dcore_overfit"
 JOB_NAME = "lyra2_overfit"
 
@@ -70,8 +71,19 @@ def build_sheet(clips: Path, output_root: Path, out_png: Path,
         rows.append(np.asarray(iio.imread(gt_mp4)))
         labels.append(f"TRAIN CLIP  {gt_mp4.stem[:40]}")
     for p in mp4s:
-        rows.append(np.asarray(iio.imread(p)))
+        # The callback writes a vertical grid of 480px blocks: block 0 is the
+        # generated sample, the rest are condition states. Only block 0 moves
+        # during training, so showing the whole grid buries the signal.
+        grid = np.asarray(iio.imread(p))
+        rows.append(grid[:, :BLOCK_H])
         labels.append(f"iter {int(p.stem.split('_')[-1])}")
+
+    # The sample carries framepack history in front of the generated chunk, so
+    # align it with the training clip from the end (see score_overfit.py).
+    n_gt = len(rows[0]) if gt_mp4 is not None else None
+    if n_gt:
+        rows = [rows[0]] + [r[len(r) - n_gt:] if len(r) > n_gt else r
+                            for r in rows[1:]]
 
     tile_w = 220
     tiles = []

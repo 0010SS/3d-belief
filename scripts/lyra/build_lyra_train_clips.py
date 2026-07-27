@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pickle
 import random
 import sys
@@ -127,22 +128,40 @@ def write_clip(out: Path, clip_id: str, frames: np.ndarray, poses_c2w: np.ndarra
 
     n = len(frames)
     inds = np.arange(n, dtype=np.int64)
+    static_depth = bool(np.all(depth[0] == depth).item()) if len(depth) > 1 else True
     iio.imwrite(out / "rgb" / f"{clip_id}.mp4", frames, fps=fps, codec="libx264",
                 macro_block_size=1, output_params=["-crf", "16", "-pix_fmt", "yuv420p"])
     np.savez(out / "pose" / f"{clip_id}.npz",
              inds=inds, data=poses_c2w.astype(np.float32))
     np.savez(out / "intrinsics" / f"{clip_id}.npz",
              inds=inds, data=np.repeat(k4[None], n, 0).astype(np.float32))
-    # Radym indexes depth per frame (`inds` + `searchsorted`), so the N identical
-    # planes must be stored explicitly. Deflate does NOT collapse them — its
-    # 32 KB window cannot see repeats 1.6 MB apart, so float32 costs ~114 MB per
-    # clip (measured). float16 halves that to ~54 MB and loses nothing that
-    # matters: Radym upcasts on read, and the depth feeds a warp, not an
-    # accumulator.
-    np.savez_compressed(out / "depth" / f"{clip_id}.npz",
-                        inds=inds, data=depth.astype(np.float16))
-    with open(out / CAPTION_DIR / f"{clip_id}.pkl", "wb") as f:
-        pickle.dump(caption_blob, f)
+    # Depth is constant over time in the default (first-frame-replicated) mode,
+    # and deflate cannot collapse the duplicates — its 32 KB window cannot see
+    # repeats 1.6 MB apart, so 81 float16 planes cost ~17 MB per clip. Store a
+    # single plane tagged inds == [-1]; scripts/lyra/patches/radym_static_depth.patch
+    # teaches Radym to broadcast it. Falls back to per-frame storage whenever
+    # the depth genuinely varies (--per-frame-depth).
+    if static_depth:
+        np.savez_compressed(out / "depth" / f"{clip_id}.npz",
+                            inds=np.array([-1], dtype=np.int64),
+                            data=depth[:1].astype(np.float16))
+    else:
+        np.savez_compressed(out / "depth" / f"{clip_id}.npz",
+                            inds=inds, data=depth.astype(np.float16))
+
+    # Every clip currently shares one fixed caption, so its 4 MB T5 embedding is
+    # byte-identical across the corpus. Write it once and hard-link the rest.
+    cap = out / CAPTION_DIR / f"{clip_id}.pkl"
+    shared = out / CAPTION_DIR / "_shared.pkl"
+    if not shared.exists():
+        with open(shared, "wb") as f:
+            pickle.dump(caption_blob, f)
+    if not cap.exists():
+        try:
+            os.link(shared, cap)
+        except OSError:
+            with open(cap, "wb") as f:
+                pickle.dump(caption_blob, f)
 
 
 def main() -> None:

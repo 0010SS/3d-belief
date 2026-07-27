@@ -423,9 +423,29 @@ Decisions:
 2. **Adaptation corpus = the SPOC re-rendered *train* split**
    (`data/all_rerendered_root/train`), which *is* present on the current node:
    **49,346 episodes over 4,691 houses**, of which only **42 houses appear in
-   3D-CORE** and are excluded. This is the same corpus
-   `dfot_finetune_spoc.ckpt` was finetuned on, so **the train-vs-val asymmetry
-   described in earlier revisions of this section no longer applies.**
+   3D-CORE** and are excluded. This moves SpMem off the *val* trajectories and
+   onto the same split the baseline is believed to have used, which removes the
+   train-vs-val mismatch described in earlier revisions of this section.
+
+   **But do not claim the corpora are identical.** `dfot_finetune_spoc.ckpt` is a
+   downloaded artifact (`SCAI-JHU/3d-belief` on HF, wired in via `paths.yaml`);
+   there is **no DFoT finetuning script or config anywhere in this repo**, so its
+   recipe is not verifiable here. "DFoT was tuned on the full train split" is an
+   inherited assertion, not a checked fact. What differs for certain:
+
+   | | DFoT | SpMem (this run) |
+   |---|---|---|
+   | episodes used | unknown (presumed all 49,346) | 2,000 sampled, seed 4242 |
+   | 3D-CORE houses | exclusion status unknown | 42 excluded |
+   | training sample | frame sequences + poses | 49 observed-frame copies + 44 future frames + a tracking-map video |
+   | sample budget | unknown | 32,000 |
+
+   The clip construction cannot be matched even in principle: SpMem's sample
+   layout is forced by its spatial-memory branch (`training/dataset_ref.py`
+   slices 49 source frames into 5 conditioning / 10 reference, alongside a
+   parallel tracking video), and DFoT has no such branch. The defensible claim
+   is **"same simulator, same train split, each adapted under its own recipe"** —
+   not "trained on the same data".
 
    The corpus actually built is a reproducible sample of it: 2,000 trajectories
    drawn with `--episode-seed 4242`, stride 8, ≤6 clips per trajectory →

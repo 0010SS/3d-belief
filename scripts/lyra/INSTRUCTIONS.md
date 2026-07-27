@@ -97,3 +97,77 @@ First measured result (4 GPUs, DP=4, lr 1e-4):
 
 Rising on both => the training path is correct. Do NOT use the training loss as
 the gate; it is sampled at a random diffusion timestep and is far too noisy.
+
+## Decision log
+
+- **2026-07-27, user:** the adaptation corpus must match DFoT / 3D-Belief coverage
+  **exactly — exclude nothing.** DFoT was finetuned on the full SPOC train split
+  including the 42 houses that appear in 3D-CORE, so excluding them handicapped
+  Lyra rather than making it fair. Build with `--allow-contaminated`. Pool is
+  31,428 episodes (>=81 frames), 330 of them in 3D-CORE houses. **Report this**
+  wherever the adapted row appears: neither DFoT nor adapted-Lyra is
+  contamination-free; that is parity, not cleanliness.
+- **2026-07-27:** clip storage cut 22 MB -> 1.0 MB by storing one depth plane
+  (`inds == [-1]`, broadcast by `patches/radym_static_depth.patch`) and
+  hard-linking the identical T5 caption. Corpus size is no longer disk-bound.
+
+## Speed levers — all measured, all closed (2026-07-27)
+
+Do not re-litigate these without new evidence.
+
+| lever | verdict | evidence |
+|---|---|---|
+| larger batch size | **no** | ~490 MiB free of 81,559 MiB per GPU at steady state; and 100% util / 38 s steps means compute-bound, so 2x batch = 2x step time, no throughput gain |
+| LoRA | **no** | `Lyra2Model.build_net` never calls `maybe_inject_lora_to_net`; enabling `lora_config` gives the side effects without adapters. ~5% gain (optimizer + all-reduce on 4.2B, out of a step that is 58% data prep) for a change at the FSDP/DCP-load boundary + re-running the validated overfit gate |
+| freeze more modules | **already on** | 4,195,532,800 / 16,394,878,784 trainable (25.6%), **all of it self_attn**. cam_encoder/buffer_encoder/clean_patch_embeddings/patch_embedding resolve to None under this config (wan2pt1_lyra2.py:100,115) |
+| context parallelism | **no** | 38246 tokens = 2 x 13 x 1471; TE needs per-GPU length divisible by 2 |
+| fewer iterations | **yes, applied** | max_iter 4000 -> 500 |
+
+**Never drop self_attn from `framepack_trainable_modules`** — the remaining four
+entries match zero parameters, so it would train nothing and emit a "finetuned"
+checkpoint identical to the base model. `run_finetune.sh` now waits for 4 GPUs
+rather than falling back.
+
+Step-time breakdown (measured over 230 iterations): VAE encode + tokenize 14.2 s,
+camera/plucker conditioning 7.8 s, self-aug 3.9 s, model fwd/bwd + optimizer ~12 s.
+58% is data prep, which is why parameter-side tricks do not help.
+
+## 2026-07-27 ~05:00 — convergence over speed
+
+User: "don't need to rush ... first just make sure that it converges", and will
+signal when to generate. So `max_iter` went 500 -> **4000**.
+
+Rationale, with the arithmetic that forced it:
+
+| iters | samples (global batch 4) | epochs over 4,402 clips | hours |
+|---:|---:|---:|---:|
+| 250 | 1,000 | 0.23 | 2.6 |
+| 500 | 2,000 | 0.45 | 5.3 |
+| 1500 | 6,000 | 1.36 | 15.8 |
+| 4000 | 16,000 | 3.63 | 42.2 |
+
+At 500 iterations most clips are seen once or not at all — "has it converged"
+is not answerable there, and a flat loss curve would carry no information. 4000
+is the first setting where the question is fair. A high cap is cheap because
+checkpoints land every 250 iterations: stop as soon as the block-averaged trend
+flattens and use the last checkpoint.
+
+**Do not start generation until the user asks.** Convergence first.
+
+## 2026-07-27 16:30 — GPU scavenging
+
+User: "keep looking for spare GPUs and launch your training. Don't use the GPUs
+that SpMem is using."
+
+`run_finetune.sh` now:
+* polls **all 8 GPUs** (`CANDIDATE_GPUS` default `0..7`), not a fixed subset;
+* **excludes any GPU hosting a SpMem process** — `spmem_gpus()` matches
+  `envs/spmem|scripts/spmem|spmem_` in the cmdline of every process on the card.
+  This is a *dynamic* check, not a hardcoded list: SpMem's renderers cycle their
+  allocation, so a low memory reading is not evidence the card is free;
+* polls every **300 s** instead of 1200 s, to catch a window as soon as it opens;
+* still requires **4** GPUs (3 OOMs, and the reduced-trainable fallback would
+  train zero parameters — see the speed-levers table above).
+
+It logs which GPUs SpMem holds on every wait, so the reason for waiting is
+always visible in `outputs/lyra_train/finetune.log`.

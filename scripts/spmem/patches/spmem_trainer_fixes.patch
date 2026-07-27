@@ -1,0 +1,74 @@
+diff --git a/training/cogvideox_image_to_video_sft_ref.py b/training/cogvideox_image_to_video_sft_ref.py
+index 4a8b7bd..a4b910b 100755
+--- a/training/cogvideox_image_to_video_sft_ref.py
++++ b/training/cogvideox_image_to_video_sft_ref.py
+@@ -562,18 +562,38 @@ def main(args):
+ 
+     text_encoder.requires_grad_(False)
+     vae.requires_grad_(False)
+-    # transformer.requires_grad_(True)
+-    # print("===================trainable_module_name====================")
+-    # transformer.requires_grad_(False)
+-    # for name, param in transformer.named_parameters():
+-        
+-    #     for trainable_module_name in args.trainable_modules:
+-    #         if trainable_module_name in name:
+-    #             print("===> train params:", name)
+-    #             param.requires_grad = True
+-    #             break    
+-    
+-    
++
++    # Upstream ships this block commented out, so --trainable_modules is silently
++    # ignored and the WHOLE transformer trains: 8.26 B params instead of the
++    # 2.64 B (31.9%) the documented recipe targets. That is not just a cost bug —
++    # full-finetuning an 8 B backbone on a small adaptation budget also risks
++    # washing out CogVideoX's priors, when the point of the recipe is to adapt
++    # only the spatial-memory branch that consumes the tracking maps.
++    #
++    # Restored. Measured effect: AdamW fp32 state drops 66 GB -> 21 GB (11.3 GB
++    # per GPU under ZeRO-2), which is also what makes running without gradient
++    # checkpointing feasible.
++    if args.trainable_modules:
++        transformer.requires_grad_(False)
++        n_tr = n_tot = 0
++        for name, param in transformer.named_parameters():
++            n_tot += param.numel()
++            if any(m in name for m in args.trainable_modules):
++                param.requires_grad = True
++                n_tr += param.numel()
++        print(f"===> trainable {n_tr/1e9:.3f} B / {n_tot/1e9:.3f} B "
++              f"({100*n_tr/max(n_tot,1):.1f}%) via --trainable_modules "
++              f"{args.trainable_modules}", flush=True)
++        if n_tr == 0:
++            raise ValueError(
++                f"--trainable_modules {args.trainable_modules} matched no "
++                "parameter names; refusing to train a fully frozen transformer.")
++    else:
++        transformer.requires_grad_(True)
++        print("===> --trainable_modules empty: training the FULL transformer",
++              flush=True)
++
++
+     VAE_SCALING_FACTOR = vae.config.scaling_factor
+     VAE_SCALE_FACTOR_SPATIAL = 2 ** (len(vae.config.block_out_channels) - 1)
+ 
+@@ -1182,7 +1202,17 @@ def main(args):
+ 
+             if accelerator.is_main_process:   ###***###
+                 # if (epoch + 1) % args.validation_epochs == 0 or global_step % 10 == 0:
+-                if global_step % 10 == 0:
++                # Upstream hardcodes `global_step % 10`, which ignores
++                # --validation_epochs (documented as "run validation every X
++                # training steps") and fires 800 times over an 8000-step run.
++                # Each firing builds a whole CogVideoX pipeline and generates a
++                # video, so it costs more than the training it is monitoring.
++                # It also requires Vid_target.mp4 / Vid_source.mp4 in each
++                # --validation_dir, which the adaptation clips do not carry.
++                # Honour the flag, and treat <= 0 as "never" — we monitor with
++                # scripts/spmem/check_overfit.py instead, which compares against
++                # a clip's real future frames and emits a contact sheet.
++                if args.validation_epochs > 0 and global_step % args.validation_epochs == 0:
+ 
+                     accelerator.print("===== Memory before validation =====")
+                     print_memory(accelerator.device)

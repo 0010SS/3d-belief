@@ -41,15 +41,33 @@ if [ -d "$CLIPS" ]; then
   fi
 fi
 
-# Intermediate accelerate checkpoints: the final transformer/ is what generation
-# loads, so once it exists the numbered checkpoints are redundant.
+# Intermediate accelerate checkpoints. Two cases:
+#  a) a final transformer/ exists -> every numbered checkpoint is redundant;
+#  b) training still running      -> keep the newest KEEP_CKPT, drop older ones.
+# Case (b) exists so accelerate's own checkpoints_total_limit can be set high:
+# its rotation deletes a checkpoint while ranks are still writing it, which
+# killed a run at step 300 with
+# "FileNotFoundError: diffusion_pytorch_model.safetensors.index.json".
+KEEP_CKPT="${KEEP_CKPT:-2}"
 for d in outputs/spmem_train/*/; do
-  [ -f "$d/transformer/config.json" ] || continue
-  for c in "$d"checkpoint-*/; do
-    [ -d "$c" ] || continue
-    say "$c (final transformer/ exists)" "$(sz $c)"
-    CANDIDATES+=("$c")
-  done
+  if [ -f "$d/transformer/config.json" ]; then
+    for c in "$d"checkpoint-*/; do
+      [ -d "$c" ] || continue
+      say "$c (final transformer/ exists)" "$(sz $c)"
+      CANDIDATES+=("$c")
+    done
+  else
+    # sort numerically by step, drop all but the newest KEEP_CKPT
+    mapfile -t cks < <(ls -d "$d"checkpoint-*/ 2>/dev/null | sed 's|/$||' \
+                        | sort -t- -k2 -n)
+    n=${#cks[@]}
+    if [ "$n" -gt "$KEEP_CKPT" ]; then
+      for ((i=0; i<n-KEEP_CKPT; i++)); do
+        say "${cks[$i]} (superseded; keeping newest $KEEP_CKPT)" "$(sz "${cks[$i]}")"
+        CANDIDATES+=("${cks[$i]}")
+      done
+    fi
+  fi
 done
 
 # Per-step debug dumps from generation (--save-debug writes 49 PNGs per step).

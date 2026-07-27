@@ -167,6 +167,20 @@ Plus three `case` arms in `scripts/rollouts/reasoning.sh`
    equal between the DFoT and Lyra workspaces for all three tasks.
 4. **No GT depth anywhere.** Scale alignment uses the VGGT-SPOC cloud; the adaptation corpus
    uses DA3 depth, the same backend Lyra uses at inference.
+4b. **Adaptation coverage matches the baselines exactly — nothing is excluded.**
+   `dfot_finetune_spoc.ckpt` was finetuned on the *full* SPOC re-rendered train split, which
+   includes the 42 houses that also appear in 3D-CORE. An earlier revision of this document
+   excluded those houses from Lyra's corpus; that was reversed by explicit decision, because
+   denying Lyra data the baseline was given is a handicap, not a fairness measure. The corpus
+   is now drawn from all **31,428** episodes with ≥81 frames, of which **330 lie in 3D-CORE
+   houses** (1.05%) and are kept.
+
+   **The consequence must be stated wherever these rows are reported:** neither the DFoT row
+   nor the adapted Lyra row is contamination-free. Both models may have seen ~1% of the
+   evaluation houses during adaptation. This is *parity*, not cleanliness. The zero-shot Lyra
+   row has no such exposure at all, which makes the zero-shot-vs-adapted gap the cleaner
+   internal comparison. Note this differs from SpMem's choice (`SPMEM.md` §10.2 point 3), which
+   excludes the overlapping houses and is therefore stricter than both.
 5. **Seed 4242** everywhere (the `RESULTS.md` value; `scripts/rollouts/reasoning.sh` defaults to
    42, so `SEED=4242` must be exported explicitly).
 6. **Reproduce the DFoT-VGGT row locally** before comparing — see `SPMEM.md` §5.3–5.4 for why
@@ -188,9 +202,11 @@ Every baseline in `RESULTS.md` is SPOC-finetuned, so a zero-shot Lyra row would 
 houses) — the corpus `dfot_finetune_spoc.ckpt` was tuned on. Adapting Lyra on it removes the
 train-vs-val corpus asymmetry that `SPMEM.md` §10.2 had to document as a known limitation.
 
-- **Contamination.** Only **42** of the 4,691 train houses appear in 3D-CORE, leaving **4,649
-  clean houses / 48,856 clean episodes**. The guard and house-set logic in
-  `scripts/spmem/build_spoc_clips.py` are reused; disjointness is asserted after the build.
+- **Coverage: the full train split, unfiltered.** Drawn from all **31,428** episodes with
+  ≥81 frames, including the **330** that lie in 3D-CORE houses — matching what
+  `dfot_finetune_spoc.ckpt` was trained on. `build_lyra_train_clips.py --allow-contaminated`
+  selects this; the contamination guard is retained in the script and is what the zero-shot
+  and ablation corpora would use. See fairness invariant 4b for the consequence.
 - **Clip length.** Lyra's `TRAINING.md` describes >1000-frame web video, but the dataloader
   takes a configurable `sample_n_frames` and pads short clips. **65.4%** of SPOC train episodes
   have ≥81 frames (~32,000), so a one-chunk corpus is plentiful; 31.7% have ≥161.
@@ -346,6 +362,47 @@ with every convention intact:
 Corpus census from the same run: **31,098 usable episodes** (490 episodes dropped as
 contaminated across 210 3D-CORE house ids, 17,758 dropped for `< 81` frames). Storage came out
 at **24 MB/clip**, not the 54 MB estimated.
+
+**Single-scene overfit gate — PASSED**
+
+Trained on exactly one SPOC clip and watched the sampler converge onto it
+(`scripts/lyra/check_overfit.py`, scored by `scripts/lyra/score_overfit.py`).
+
+| iter | align | PSNR |
+|---:|---:|---:|
+| 1 | 0.383 | 16.42 dB |
+| 20 | 0.485 | 17.11 dB |
+| 40 | 0.719 | 19.84 dB |
+| 60 | **0.750** | **20.40 dB** |
+
+Monotonic on both measures: **+0.367 align, +3.98 dB** in 60 iterations. Visually
+(`outputs/lyra_train/overfit_progress_VALIDATED.png`) the sample goes from
+undifferentiated fog at iteration 1 to the training scene's stone wall, orange
+floor and wall-mounted TV by iteration 60 — and, importantly, **learns to respect
+the letterbox**: at iteration 1 content bleeds across the full 832 px canvas, by
+iteration 40 the grey side bars are reproduced. The model is picking up our
+camera convention, not just texture statistics.
+
+This gate covers the whole adaptation path at once: clip layout, pose and
+intrinsics conventions, the DA3 depth channel, the T5 caption embeddings, the
+trainable-module selection and the FSDP configuration.
+
+Note the training loss is *not* a usable gate — it is evaluated at a randomly
+sampled diffusion timestep each step and bounces between 0.011 and 0.056 with no
+visible trend over the same window.
+
+**Training configuration that works on this node**
+
+- **4 GPUs, plain DP=4**, ~75–81 GB/GPU, ~35–48 s/iteration, 17.0 B parameters.
+- **3 GPUs OOMs.** FSDP shards weights but not activations; with `batch_size=1`
+  each rank still holds a full sample, so data parallelism alone does not buy
+  activation headroom. The 4th rank helps only via extra optimizer-state
+  sharding, and it is enough — the 3-GPU run missed by 374 MB.
+- **Context parallelism is unavailable.** The sequence is 38246 tokens
+  (= 2 × 13 × 1471). CP=2 leaves an odd 19123 per rank and transformer_engine
+  asserts `Sequence length per GPU needs to be divisible by 2`; CP=4 fails the
+  outer divisibility check. So CP cannot be used to cut activation memory here.
+- `block_wise` selective activation checkpointing is already on by default.
 
 **Done and verified**
 

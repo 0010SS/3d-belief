@@ -1,0 +1,31 @@
+diff --git a/Lyra-2/lyra_2/_src/datasets/radym.py b/Lyra-2/lyra_2/_src/datasets/radym.py
+index 52e40b5..5627edd 100644
+--- a/Lyra-2/lyra_2/_src/datasets/radym.py
++++ b/Lyra-2/lyra_2/_src/datasets/radym.py
+@@ -193,9 +193,23 @@ class Radym(BaseDataset):
+                 depth_npz_path = data_base_path / self.depth_folder / f"{data_key}.npz"
+                 if depth_npz_path.exists():
+                     with np.load(depth_npz_path) as depth_data:
+-                        f_idx = np.searchsorted(depth_data["inds"], frame_indices)
+-                        assert np.all(depth_data["inds"][f_idx] == frame_indices), "Depth not found"
+-                        depth_np = depth_data["data"][f_idx].astype(np.float32)
++                        # A clip whose depth is constant over time stores ONE
++                        # plane and marks it with inds == [-1]. Lyra's own
++                        # inference replicates the first frame's depth across
++                        # every frame (lyra2_custom_traj_inference.py:487), so
++                        # our training clips do the same. Storing 81 identical
++                        # 480x832 planes costs ~17 MB/clip and deflate cannot
++                        # collapse them: its 32 KB window cannot see repeats
++                        # 1.6 MB apart.
++                        inds = depth_data["inds"]
++                        if inds.shape == (1,) and int(inds[0]) == -1:
++                            plane = depth_data["data"][0].astype(np.float32)
++                            depth_np = np.broadcast_to(
++                                plane, (len(frame_indices),) + plane.shape).copy()
++                        else:
++                            f_idx = np.searchsorted(inds, frame_indices)
++                            assert np.all(inds[f_idx] == frame_indices), "Depth not found"
++                            depth_np = depth_data["data"][f_idx].astype(np.float32)
+                 else:
+                     if OpenEXR is None:
+                         raise ImportError("OpenEXR is required to read EXR depth archives")

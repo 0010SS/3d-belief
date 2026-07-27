@@ -42,21 +42,44 @@ VAL_EVERY="${VAL_EVERY:-0}"
 # branch trainable there may be headroom to drop it for speed; GRAD_CKPT=0 tests
 # that. Keep 1 unless a measurement says otherwise.
 GRAD_CKPT="${GRAD_CKPT:-1}"
+# Per-GPU micro-batch. Raising this does NOT buy throughput on its own — at
+# 17,550 tokens/sample the GPUs are already compute-saturated, so batch 2 roughly
+# doubles step time for half the steps. It is worth setting to 2 for a different
+# reason: 4 GPUs x 2 = effective batch 8, which is what SpMem's recipe uses.
+TRAIN_BS="${TRAIN_BS:-1}"
+# DeepSpeed config. zero2_offload.json moves the ~21 GB AdamW state to CPU
+# (1.6 TB free here), cutting ~10 GB/GPU and removing the large allocation
+# spike in accelerator.prepare. On this shared node other tenants routinely
+# grab tens of GB during our ~10 min model load, and that spike is what OOMed
+# three launches in a row. Costs some step time; a run that survives is worth it.
+ZERO_CFG="${ZERO_CFG:-accelerate_configs/zero2.yaml}"
 DATA_CFG="${DATA_CFG:-$REPO_ROOT/outputs/spmem_train/clips_rendered_config}"
 OUT="${OUT:-$REPO_ROOT/outputs/spmem_train/spmem_spoc_ft}"
 MODEL="${MODEL:-$REPO_ROOT/third_party/spmem/ckpt/spmem_ckpt}"
 RESUME="${RESUME:-latest}"
 
+# Refuse to start alongside another trainer. Two runs sharing --output_dir race on
+# accelerate's checkpoints_total_limit rotation: one deletes a checkpoint the
+# other is mid-way through writing, and a rank dies with
+# "FileNotFoundError: diffusion_pytorch_model.safetensors.index.json". That
+# killed a run at step 300.
+RUNNING=$(ps -eo cmd --no-headers | awk '/envs\/spmem\/bin\/python/ && /cogvideox/' | wc -l)
+if [ "$RUNNING" -gt 0 ]; then
+  echo "[train] REFUSING: $RUNNING SpMem trainer process(es) already running."
+  echo "[train] Stop them first, or they will race on $OUT and corrupt checkpoints."
+  exit 1
+fi
+
 for f in videos.txt trackings.txt prompts.txt; do
   [ -s "$DATA_CFG/$f" ] || { echo "[train] missing/empty $DATA_CFG/$f — run render_clips_parallel.sh first"; exit 1; }
 done
 NCLIPS=$(wc -l < "$DATA_CFG/videos.txt")
-EFF_BATCH=$((NGPU * GRAD_ACCUM))
+EFF_BATCH=$((NGPU * TRAIN_BS * GRAD_ACCUM))
 echo "=================================================================="
 echo " SpMem SPOC finetune"
 echo "   clips           : $NCLIPS   ($DATA_CFG)"
 echo "   gpus            : $NGPU  [$GPU_IDS]"
-echo "   effective batch : $EFF_BATCH  (= $NGPU gpus x 1 x accum $GRAD_ACCUM)"
+echo "   effective batch : $EFF_BATCH  (= $NGPU gpus x bs $TRAIN_BS x accum $GRAD_ACCUM)"
 echo "   steps           : $STEPS   -> $((STEPS * EFF_BATCH)) samples"
 echo "                     ~$(python3 -c "print(f'{$STEPS*$EFF_BATCH/$NCLIPS:.1f}')") epochs over the corpus"
 echo "   lr / seed       : $LR / 4242"
@@ -72,7 +95,7 @@ gpu_ids: "$GPU_IDS"
 num_processes: $NGPU
 debug: false
 deepspeed_config:
-  deepspeed_config_file: $REPO_ROOT/third_party/spmem/accelerate_configs/zero2.yaml
+  deepspeed_config_file: $REPO_ROOT/third_party/spmem/$ZERO_CFG
   zero3_init_flag: false
 distributed_type: DEEPSPEED
 downcast_bf16: 'no'
@@ -121,7 +144,7 @@ exec "$SPMEM_ENV/bin/accelerate" launch --config_file "$ACC_CFG" \
   --dataloader_num_workers 4 --pin_memory \
   --seed 4242 --mixed_precision bf16 \
   --output_dir "$OUT" \
-  --train_batch_size 1 --max_train_steps "$STEPS" \
+  --train_batch_size "$TRAIN_BS" --max_train_steps "$STEPS" \
   --checkpointing_steps "$CKPT_STEPS" --checkpoints_total_limit "$CKPT_LIMIT" \
   --gradient_accumulation_steps "$GRAD_ACCUM" \
   $( [ "$GRAD_CKPT" = "1" ] && echo --gradient_checkpointing ) \

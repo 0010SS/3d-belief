@@ -90,7 +90,7 @@ run_row spmem_vggt \
 echo
 echo "=================== SUMMARY ($TASK, seed $SEED) ==================="
 for key in spmem_vggt dfot_vggt; do
-  f="outputs/eval/$TAG/${TASK}_${key}/_analysis/global_stats.json"
+  f="outputs/eval/$TAG/${TASK}_${key}/_analysis/global_stats_over_episodes.json"
   [ -f "$f" ] && { echo "--- $key ---"; cat "$f"; echo; }
 done
 echo "==================================================================="
