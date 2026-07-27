@@ -1,80 +1,72 @@
-# Multi-Hypothesis Diversity & Calibration Evaluation — Plan v4
+# Multi-Hypothesis Diversity & Calibration — Plan v5
 
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:subagent-driven-development.
 
-**Reviewer question being answered (verbatim):** *"Are there quantitative metrics for the diversity or calibration of the multi-hypothesis belief? Do the sampled hypotheses truly capture the actual uncertainty, or do they collapse into a single mode?"*
+**Reviewer question (verbatim):** *"Are there quantitative metrics for the diversity or calibration of the multi-hypothesis belief? Do the sampled hypotheses truly capture the actual uncertainty, or do they collapse into a single mode?"*
 
-Three distinct sub-questions. Diversity metrics alone answer only the first.
+Three sub-questions. Diversity metrics answer only the first.
 
-**Goal:** On 3D-CORE **Object Completion**, sample K=10 beliefs per step from the same partial observation and report five numbers that answer diversity, localization, calibration, coverage, and mode collapse.
+**Core reframing (v5).** Diversity is a **conditional** property: one observation in, K beliefs out, measure how they differ. It needs no task benchmark, no trajectory, and no object annotations — those are machinery for measuring fidelity to a *specific annotated object*, which is a different question. This removes 3D-CORE, and with it the `GEMINI_API_KEY` dependency that blocked v4 (`object_detection.py:15-17` raises at import; the obj_comp task manager imports it at module level, and `segment_label_with_gemini` is the only path to a mask on the *rendered* image).
 
-**Architecture:** Reuse the existing `wm_baselines` 3D-CORE rollout. `_imagine_along_path` (`belief_3d_model.py:591`) begins with `copy.deepcopy(self.imagination_model)`, so calling it K times from one frozen belief state is side-effect-free — K genuine samples from one posterior. The task manager already computes `rendered_target_pcd` and `gt_target_pcd` per step, which is exactly what Chamfer-based metrics need. Both 3D-Belief and DFoT-VGGT already emit 3D on 3D-CORE through the shared VGGT lift, so the comparison is fair by construction (`CLAUDE.md`: only the generator differs).
+**Ground truth without annotations.** SPOC ships `depth/frame_%04d_raw.npy` and `pose/frame_%04d_pose.npy` per frame. Back-projecting frames the model did **not** observe gives true scene geometry directly. This is what makes the calibration half possible with no VLM anywhere in the path.
 
 ## Global Constraints
 
-- **`PYTHONNOUSERSITE=1` on every Python invocation.** `~/.local` hijacks `pluggy`/`pandas`; pytest will not start without it.
-- **GPU 1** (`CUDA_VISIBLE_DEVICES=1`), operator-specified. Currently free (38 MiB, 0% util). This is inside the standing "GPUs 0–3 only" rule, so the earlier GPU 4 override no longer applies. Only `splat_belief` training jobs may ever be killed.
-- **Python:** `/home/ubuntu/jhu-tianmin/miniconda3/envs/3d-belief/bin/python`; Open3D code via `scripts/spmem/py3db`.
-- **Fixed parameters:** **K = 10**, hypothesis seeds `4242 + k`; **40 episodes** from `data/3d-core/object_completion` (232 available); models `3d_belief` and `dfot_vggt`; base seed **4242**.
-- **No API keys needed.** Every metric here is geometric. The VLM recognition column is explicitly out of scope and can be added later without re-running sampling.
-- **Commit with explicit paths**, never `git add -A` — the tree carries unrelated in-flight work.
-- **Disk 99% (221 GB free).** Point clouds are the bulk; abort below 40 GB.
+- **`PYTHONNOUSERSITE=1` on every Python invocation.** `~/.local` hijacks `pluggy`/`pandas`; sits in the metric path, so this is correctness, not hygiene.
+- **GPU 1** (`CUDA_VISIBLE_DEVICES=1`), operator-specified; free as of 2026-07-27. Inside the standing "GPUs 0–3" rule. Only `splat_belief` training jobs are ever killable; **never kill another process**.
+- **No API keys.** If any code path demands one, that path is out of scope — report it, do not work around it, and never borrow credentials from another user's home directory.
+- Python `/home/ubuntu/jhu-tianmin/miniconda3/envs/3d-belief/bin/python`; Open3D code via `scripts/spmem/py3db`.
+- **Fixed parameters:** **N = 40** observations, **K = 10** beliefs each, hypothesis seeds `4242 + k`, selection seed 0.
+- **Commit with explicit paths**, never `git add -A`; nothing under `outputs/` committed.
+- Disk 99% (221 GB free); voxel-downsample at 2 cm, abort below 40 GB.
+
+## Design
+
+**Observations.** N=40 context frames from `data/spoc`, stage `test` (135 scenes), **one per distinct scene**. Independence matters: an earlier iteration drew 30 windows from only 6 scenes, which would have made every confidence interval far too narrow. `scripts/diversity/pin_episodes.py` already implements one-per-scene selection with a `validate_scene_cap()` assertion — reuse it.
+
+**Sampling.** Build the model once, then sample K=10 beliefs per observation, reseeding `torch`/`numpy`/`random` with `4242 + k` before each. `compare_samplers.py` is the build-once-run-many template; `_imagine_in_place` / `_imagine_along_path` (`belief_3d_model.py:508,591`) both begin with `copy.deepcopy(self.imagination_model)`, so the K draws cannot contaminate each other — they are K genuine samples from one posterior. **One observation conditions one belief**; stop after the first keyframe, do not run an autoregressive trajectory.
+
+**Two-stage split (non-negotiable).** Stage 1 (GPU) dumps point clouds only. Stage 2 (CPU) computes every metric offline. Metric bugs must not cost GPU time.
 
 ## The five numbers
 
-All derive from two computed quantities, each per step:
-- **A** = pairwise Chamfer among the K hypotheses' `rendered_target_pcd`
-- **B** = Chamfer from each hypothesis to `gt_target_pcd`
+From two quantities per observation:
+- **A** = pairwise Chamfer among the K belief point clouds
+- **B** = Chamfer from each belief to the back-projected GT scene cloud
 
 | # | Metric | From | Answers |
 |---|---|---|---|
-| 1 | `TMD` = mean pairwise CD, normalized by GT bbox diagonal | A | Are hypotheses diverse at all? |
-| 2 | `TMD` sliced by visibility (5/55/95%) | A | Is variation localized where evidence is absent? |
-| 3 | `spread_error_ratio` = TMD / mean CD-to-GT | A,B | **Calibration** |
-| 4 | `mean_cd` vs `best_of_k_cd` | B | Coverage — do hypotheses bracket the truth? |
+| 1 | `TMD` = mean pairwise CD, normalized by scene diagonal | A | Diverse at all? |
+| 2 | `R_geo` = TMD_unobserved / TMD_observed | A | Variation localized where evidence is absent? |
+| 3 | `spread_error_ratio` = TMD_unobs / mean CD-to-GT | A,B | **Calibration** |
+| 4 | `mean_cd` vs `best_of_k_cd` | B | Coverage — do beliefs bracket the truth? |
 | 5 | `participation_ratio` | A | Effective mode count; collapse reads ~1 |
 
-**Why #3 is the answer to the reviewer's core question.** A calibrated ensemble has spread comparable to its own error. If hypotheses disagree with each other about as much as they disagree with the truth (`ratio ~ 1`), the belief is honest. `ratio << 1` means overconfident — variation exists but far too little of it, which is "collapsed toward one mode" stated quantitatively. This is the spread-skill relationship from ensemble forecasting and costs nothing extra: it is a ratio of quantities #1 and #4 already require.
+**Why #3 answers the reviewer's core question.** A calibrated ensemble has spread comparable to its own error. If beliefs disagree with each other about as much as they disagree with the truth (`ratio ~ 1`), the belief distribution is honest. `ratio << 1` means overconfident — variation exists but far too little of it, which is "collapsed toward one mode" stated quantitatively rather than asserted. It is free: a ratio of quantities #1 and #4 already require.
 
-**Why visibility slicing substitutes for a per-point observed/unseen mask.** At 95% visibility the object is nearly fully observed, so `TMD@95%` *is* the observed-region control; at 5% it is nearly all unseen. This gives the localization result using machinery that already exists (`visibility` is logged per step and is already the row structure in `RESULTS.md`), instead of building per-point visibility ray casting. A true per-point mask is a stretch goal, not a requirement.
+**Region split.** Observed = inside the context camera frustum and consistent with its depth; unobserved = the rest of the GT scene extent. `git show 296c9b4:scripts/diversity/bev.py` contains a tested `frustum_observed_mask` from an earlier iteration — recover it, do not rewrite.
 
-**Zero-diversity control (required).** Duplicate one hypothesis K times and push it through the identical metric path. `TMD` must be exactly 0 and `participation_ratio` exactly 1. This validates the measurement path end to end and catches a sampler silently ignoring its seed — the failure mode that would make every number zero by construction.
+**Zero-diversity control (required).** Push K copies of one belief through the identical metric path: `TMD` must be exactly 0 and `participation_ratio` exactly 1. Validates the measurement end to end and catches a sampler silently ignoring its seed.
 
----
+## Tasks
 
-### Task E: K-hypothesis Object Completion runner (GPU)
+### Task E2 — Stage 1 sampler (GPU)
+`scripts/diversity/sample_beliefs.py`. Select N observations one-per-scene; build model once; K seeded samples each; dump voxel-downsampled point clouds + a manifest. Also dump the back-projected GT cloud per observation.
+- [ ] Implement
+- [ ] Smoke: 2 observations, K=3, GPU 1. Report (a) **do the K clouds genuinely differ** — mean pairwise Chamfer, actual numbers, not file sizes; (b) measured **seconds per belief** and projected N=40 x K=10 x 2-model cost.
+- [ ] **STOP.** Do not run the full sweep without operator go-ahead.
 
-**Files:** `scripts/diversity/run_obj_comp_hypotheses.py` (or a `K_HYPOTHESES` env knob threaded through the existing obj_comp workspace — prefer the smallest diff that does not disturb the single-hypothesis path used by published results).
+### Task F — Stage 2 metrics (CPU)
+Extend `scripts/diversity/metrics.py`, TDD'd: `pairwise_chamfer`, `tmd`, `spread_error_ratio`, `best_of_k`. Reuse existing `participation_ratio` via `affinity_from_distance`.
+**Carry-forward (binding):** `participation_ratio` clips negative eigenvalues. Chamfer violates the triangle inequality, so record `clipped_eigenvalue_mass` per record and surface it — do not suppress the clipping; make its magnitude visible so the write-up can state whether it was negligible instead of assuming.
 
-Per episode, per step: after `agent.observe()`, draw K hypotheses by calling the imagination path K times with `torch.manual_seed(4242 + k)` before each. Save per hypothesis:
-- `rendered_target_pcd` as a voxel-downsampled `.npz` (2 cm)
-- the existing per-hypothesis metrics dict
-Save once per step: `gt_target_pcd`, `visibility`, GT bbox diagonal.
-
-- [ ] **Step 1:** implement; do not alter single-hypothesis behaviour when `K=1`
-- [ ] **Step 2:** smoke on 1 episode, K=3. **Verify the K point clouds differ.** If identical, STOP — the sampler is not consuming the seed.
-- [ ] **Step 3:** report measured seconds-per-hypothesis and projected 40-episode cost, then run the full sweep on GPU 1
-- [ ] **Step 4:** commit
-
-### Task F: Metrics (CPU)
-
-**Files:** `scripts/diversity/obj_comp_diversity.py`; extend `scripts/diversity/metrics.py`
-
-Add, TDD'd: `pairwise_chamfer(clouds) -> (K,K)`, `tmd(clouds, normalizer)`, `spread_error_ratio(tmd, mean_cd)`, `best_of_k(cds)`. Reuse the existing `participation_ratio` (feed it `affinity_from_distance(pairwise_chamfer)`).
-
-**Carry-forward (binding):** `participation_ratio` clips negative eigenvalues. Chamfer is not a true metric either (it violates the triangle inequality), so record `clipped_eigenvalue_mass` per record and surface it. Do not suppress the clipping — make its magnitude visible so the write-up can state whether it was negligible rather than assume it.
-
-Include the zero-diversity control as a test: K identical clouds must give TMD exactly 0 and PR exactly 1.
-
-### Task G: Aggregate + write-up
-
-Table per model x visibility bin (5/55/95%): TMD, spread-error ratio, mean CD, best-of-10 CD, participation ratio — with **bootstrap 95% CIs over the true N** (40 episodes here; note 3D-CORE has 232 object_completion / 163 room_completion on this node, not the 233/263 quoted in the reviewer proposal).
-
-Write-up must state: K=10 and that TMD/PR are K-dependent; that visibility bins substitute for a per-point observed/unseen mask; the zero-control result; and that Room Completion and the K-curve were out of scope.
+### Task G — Aggregate + write-up
+Table per model: the five numbers with **bootstrap 95% CIs over the true N**. Write-up must state K=10 and that TMD/PR are K-dependent; the zero-control result; that GT geometry comes from back-projected depth of unobserved frames; and that 3D-CORE task metrics were out of scope.
 
 ## Stop-and-Report
 
-1. Smoke shows identical hypotheses → seed not reaching sampler; every number would be zero by construction.
-2. Zero-diversity control does not give exactly TMD=0 / PR=1 → the metric path itself is wrong.
-3. `clipped_eigenvalue_mass` large → participation ratio untrustworthy; report numbers 1-4 only.
-4. Measured cost implies the 40-episode sweep exceeds the remaining budget → report and let the operator cut N.
+1. Smoke shows identical beliefs → seed not reaching sampler; every number zero by construction.
+2. Zero-diversity control not exactly TMD=0 / PR=1 → the metric path itself is wrong.
+3. `clipped_eigenvalue_mass` large → participation ratio untrustworthy; report #1–#4 only.
+4. Any code path demanding an API key → out of scope, report it.
+5. DFoT-VGGT cannot be conditioned on a single observation without materially different plumbing → report and complete 3D-Belief first. One finished model beats two half-done.
