@@ -80,7 +80,7 @@ the agent's heading, snapped to a navigable position using AI2-THOR's
 every run.
 
 *Sizing note:* an earlier draft used a 4-pose ring at yaw {−135°, −45°, +45°,
-+135°}. That was sized for ~4 GPUs; the run is confined to **GPU 2 alone**, and
++135°}. That was sized for ~4 GPUs; the run is confined to **GPU 4 alone**, and
 4 poses would cost ~12 GPU-hours — over the entire budget. Probe poses are the
 right thing to cut, because diversity is measured *across hypotheses* at a fixed
 pose: extra poses only add samples, whereas cutting K weakens every metric and
@@ -110,9 +110,12 @@ purely on the dumped artifacts.
 The split matters for the schedule: metric bugs cost zero GPU time, and Stage 2
 can be written and tested while the Stage-1 sweep runs.
 
-**Compute.** Everything runs on **GPU 2** (`CUDA_VISIBLE_DEVICES=2`), which is
-clear as of 2026-07-27. GPUs 0–3 only, per standing operator instructions, and
-no other user's jobs may be killed.
+**Compute.** Everything runs on **GPU 4** (`CUDA_VISIBLE_DEVICES=4`), explicitly
+authorised by the operator on 2026-07-27. This is a deliberate one-off override
+of the standing "GPUs 0–3 only" instruction in `scripts/spmem/USER_INSTRUCTIONS.md`
+— that rule still holds for all other work. GPU 4 currently hosts a `lyra2`
+training job (~20 GB used, ~61 GB free); share the card, do not kill that job.
+Only `splat_belief` training jobs may ever be killed.
 
 **Disk.** The volume is at 100% (~139 GB free). Artifacts are dumped compactly
 as above; `scripts/spmem/cleanup_disk.sh` runs after aggregation. Estimated
@@ -229,9 +232,9 @@ entirely inside its shadow.
 
 | Window | Work | Gate |
 |---|---|---|
-| 0.0–0.5 | Timing calibration on GPU 2: per-imagine wall-clock for both models on 1 episode; confirm DFoT probe-API parity | Sets K / stride / pose count. See budget below |
+| 0.0–0.5 | Timing calibration on GPU 4: per-imagine wall-clock for both models on 1 episode; confirm DFoT probe-API parity | Sets K / stride / pose count. See budget below |
 | 0.5–2.0 | Stage-1 probe harness; smoke on 2 episodes | Dumps load and are non-degenerate |
-| 2.0–2.25 | Launch Stage-1 sweep on GPU 2, background, 30 eps × 2 models (~3 h) | — |
+| 2.0–2.25 | Launch Stage-1 sweep on GPU 4, background, 30 eps × 2 models (~3 h) | — |
 | 2.25–5.0 | Stage-2 metric code + fixture tests (CPU, fully overlapping the sweep) | §4.3 separates the two synthetic fixtures |
 | 5.0–5.5 | Sweep completes; Stage 2 over full dumps | — |
 | 5.5–7.0 | Aggregate into R1, R2, F1 | — |
@@ -239,7 +242,7 @@ entirely inside its shadow.
 | 8.5–10.0 | Buffer, disk cleanup, commit | — |
 
 **Budget arithmetic.** 30 eps × ~9 probe steps × 1 pose × K=10 × 2 models =
-5,400 imagines. At the assumed 2 s that is ~3.0 h on GPU 2, fitting the
+5,400 imagines. At the assumed 2 s that is ~3.0 h on GPU 4, fitting the
 2.25–5.25 window. The 0.0–0.5 calibration replaces the assumption with a
 measurement, because the whole schedule hangs off that one number:
 
@@ -278,4 +281,4 @@ support the claim, and the finding reverts to §4.1 + §4.2 only.
 | Per-imagine slower than assumed | 0.0–0.5 gate and the §6 budget table; cut poses, then stride, then K |
 | DFoT probe-API parity breaks in the nav interface | Detected at 0.0–0.5; fall back to comparing at the video-frame level |
 | Disk fills (100% used, 139 GB free) | Compact dumps, cleanup after aggregation, monitor during sweep |
-| GPU contention with concurrent nav ablations | Confined to GPU 2, clear as of 2026-07-27; never touch another user's jobs on 0/1/3 |
+| GPU contention | Confined to GPU 4, which hosts a lyra2 training job (~20 GB, ~61 GB free) as of 2026-07-27. Share it; never kill it. Only `splat_belief` training jobs may ever be killed. |

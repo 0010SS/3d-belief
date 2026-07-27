@@ -15,7 +15,7 @@
 ## Global Constraints
 
 - **`PYTHONNOUSERSITE=1` on every single Python invocation.** `~/.local/lib/python3.10/site-packages` on this node hijacks `pluggy`/`pandas`/`dask` imports. Without it `pytest` does not even start (`ImportError: cannot import name 'HookimplOpts'`). This is not optional hygiene — it is a correctness issue for any aggregated number.
-- **GPU 2 only:** `CUDA_VISIBLE_DEVICES=2`. Standing operator instruction is GPUs 0–3 only; GPUs 0/1/3 are running another user's nav ablations. **Never kill another user's job.** Only `splat_belief` training jobs may ever be killed.
+- **GPU 4:** `CUDA_VISIBLE_DEVICES=4`, explicitly authorised by the operator on 2026-07-27 as a one-off override of the standing "GPUs 0–3 only" rule in `scripts/spmem/USER_INSTRUCTIONS.md`; that rule still applies to all other work. GPU 4 hosts a `lyra2` training job (~20 GB used, ~61 GB free) — **share the card, never kill that job.** Only `splat_belief` training jobs may ever be killed. If the lyra2 job grows and Stage 1 OOMs, stop and report rather than freeing memory by killing it.
 - **Python interpreter:** `/home/ubuntu/jhu-tianmin/miniconda3/envs/3d-belief/bin/python`. Stage-1 scripts that touch Open3D must run via the `scripts/spmem/py3db` wrapper (sets `LD_LIBRARY_PATH` for `libGL`).
 - **Disk is at 100% (~139 GB free).** Dump compactly; run `scripts/spmem/cleanup_disk.sh` after aggregation. Abort the sweep if free space drops below 40 GB.
 - **Fixed experiment parameters:** 30 episodes with `length_annotation == "short"` from `data/spoc_trajectories_val`, probe stride `P=4`, `K=10` hypotheses, temperature `0.5`, replay seed `42`, hypothesis seeds `4242 + k` for `k` in `0..K-1`.
@@ -56,7 +56,7 @@ Gates the entire schedule: every downstream sizing decision hangs off measured s
 - [ ] **Step 1: Write the calibration script**
 
 ```python
-"""Measure per-imagine wall clock for both world models on GPU 2. Throwaway."""
+"""Measure per-imagine wall clock for both world models on GPU 4. Throwaway."""
 import os, sys, time, json
 import numpy as np
 import torch
@@ -84,7 +84,7 @@ Drive it by instantiating a nav workspace far enough to obtain a world model wit
 
 ```bash
 cd /home/ubuntu/jhu-tianmin/zwen19/3d-belief && \
-PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=2 XFORMERS_DISABLED=1 \
+PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=4 XFORMERS_DISABLED=1 \
 OBJAVERSE_DATA_DIR=data/2023_07_28 OBJAVERSE_HOUSES_DIR=data/houses_2023_07_28 \
 scripts/spmem/py3db scripts/diversity/calibrate_timing.py --model belief_3d 2>&1 | tail -20
 ```
@@ -95,7 +95,7 @@ Expected: a printed mean seconds-per-imagine.
 
 ```bash
 cd /home/ubuntu/jhu-tianmin/zwen19/3d-belief && \
-PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=2 XFORMERS_DISABLED=1 \
+PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=4 XFORMERS_DISABLED=1 \
 OBJAVERSE_DATA_DIR=data/2023_07_28 OBJAVERSE_HOUSES_DIR=data/houses_2023_07_28 \
 scripts/spmem/py3db scripts/diversity/calibrate_timing.py --model dfot_vggt 2>&1 | tail -20
 ```
@@ -431,7 +431,7 @@ Note `probe_goals` must **not** be snapped to model-derived occupancy. Snap to n
 
 ```bash
 cd /home/ubuntu/jhu-tianmin/zwen19/3d-belief && \
-PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=2 XFORMERS_DISABLED=1 \
+PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=4 XFORMERS_DISABLED=1 \
 OBJAVERSE_DATA_DIR=data/2023_07_28 OBJAVERSE_HOUSES_DIR=data/houses_2023_07_28 \
 scripts/spmem/py3db scripts/diversity/run_hypothesis_probe.py \
   --model belief_3d --num-episodes 2 --out outputs/diversity/smoke 2>&1 | tail -30
@@ -461,7 +461,7 @@ Expected: non-zero point counts and `OK: hypotheses differ`. **If hypotheses are
 ```bash
 cd /home/ubuntu/jhu-tianmin/zwen19/3d-belief && mkdir -p logs/diversity && \
 for M in belief_3d dfot_vggt; do
-  PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=2 XFORMERS_DISABLED=1 \
+  PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=4 XFORMERS_DISABLED=1 \
   OBJAVERSE_DATA_DIR=data/2023_07_28 OBJAVERSE_HOUSES_DIR=data/houses_2023_07_28 \
   scripts/spmem/py3db scripts/diversity/run_hypothesis_probe.py \
     --model $M --num-episodes 30 --subset short \
@@ -469,7 +469,7 @@ for M in belief_3d dfot_vggt; do
 done
 ```
 
-Run this sequentially in one background job — both models share GPU 2, so running them concurrently would only contend. Expected ~3 h total.
+Run this sequentially in one background job — both models share GPU 4, so running them concurrently would only contend. Expected ~3 h total.
 
 - [ ] **Step 5: Commit and proceed to Task 4 while the sweep runs**
 
@@ -1532,7 +1532,7 @@ git commit -m "diversity: aggregate tables R1/R2 and figure R1"
 
 - [ ] **Step 1: Write the results document**
 
-Cover: the setting (30 short SPOC ObjectNav val episodes, K=10, T=0.5, GPU 2); the open-loop probe and why it is open-loop; Tables R1/R2 and Figure R1; and the method notes for each metric family.
+Cover: the setting (30 short SPOC ObjectNav val episodes, K=10, T=0.5, GPU 4); the open-loop probe and why it is open-loop; Tables R1/R2 and Figure R1; and the method notes for each metric family.
 
 State plainly, not as buried caveats:
 - Best-of-K is monotone in K by construction and is reported descriptively; the structure claim rests on the participation ratio.
