@@ -74,10 +74,19 @@ Imagining toward *frontier goals* would be more faithful to deployment, but the
 frontier set is derived from each model's own occupancy map and therefore
 differs between 3D-Belief and DFoT — the comparison would be confounded.
 
-Use instead a **deterministic, model-independent probe ring**: 4 poses at yaw
-offsets {−135°, −45°, +45°, +135°} relative to the agent's heading, 1.5 m out,
-each snapped to a navigable position using AI2-THOR's *ground-truth* scene
-reachability. Identical poses for every model, every hypothesis, every run.
+Use instead a **deterministic, model-independent probe pose**: 1.5 m ahead along
+the agent's heading, snapped to a navigable position using AI2-THOR's
+*ground-truth* scene reachability. Identical for every model, every hypothesis,
+every run.
+
+*Sizing note:* an earlier draft used a 4-pose ring at yaw {−135°, −45°, +45°,
++135°}. That was sized for ~4 GPUs; the run is confined to **GPU 2 alone**, and
+4 poses would cost ~12 GPU-hours — over the entire budget. Probe poses are the
+right thing to cut, because diversity is measured *across hypotheses* at a fixed
+pose: extra poses only add samples, whereas cutting K weakens every metric and
+in particular would destroy §4.3, which needs K large enough for `PR ≈ K` to be
+distinguishable from `PR ≈ 2`. If the §6 timing gate measures ≤ 1.0 s per
+imagine, add back the ±45° pair; otherwise stay at one pose.
 
 ### 3.3 Two-stage split
 
@@ -101,10 +110,14 @@ purely on the dumped artifacts.
 The split matters for the schedule: metric bugs cost zero GPU time, and Stage 2
 can be written and tested while the Stage-1 sweep runs.
 
+**Compute.** Everything runs on **GPU 2** (`CUDA_VISIBLE_DEVICES=2`), which is
+clear as of 2026-07-27. GPUs 0–3 only, per standing operator instructions, and
+no other user's jobs may be killed.
+
 **Disk.** The volume is at 100% (~139 GB free). Artifacts are dumped compactly
 as above; `scripts/spmem/cleanup_disk.sh` runs after aggregation. Estimated
-footprint: 30 eps × ~9 probe steps × 10 hypotheses × 4 poses ≈ 11k render sets,
-target < 25 GB.
+footprint: 30 eps × ~9 probe steps × 10 hypotheses × 1 pose ≈ 2.7k render sets
+per model, target < 10 GB total.
 
 ## 4. Metrics
 
@@ -211,22 +224,33 @@ plus the per-cell entropy heatmap.
 
 ## 6. Schedule (10 h)
 
+Single GPU, so the Stage-1 sweep is the critical path and Stage 2 is written
+entirely inside its shadow.
+
 | Window | Work | Gate |
 |---|---|---|
-| 0.0–0.5 | Timing calibration: per-imagine wall-clock for both models on 1 episode; confirm DFoT probe-API parity | If per-imagine > 6 s, cut K to 6 or probe stride to 6 |
+| 0.0–0.5 | Timing calibration on GPU 2: per-imagine wall-clock for both models on 1 episode; confirm DFoT probe-API parity | Sets K / stride / pose count. See budget below |
 | 0.5–2.0 | Stage-1 probe harness; smoke on 2 episodes | Dumps load and are non-degenerate |
-| 2.0–2.5 | Launch Stage-1 sweep in background, 30 eps × 2 models, sharded across freed GPUs | — |
-| 2.5–5.0 | Stage-2 metric code + tests (CPU, concurrent with sweep) | §4.3 separates the two synthetic fixtures |
-| 5.0–6.0 | Sweep completes; Stage 2 over full dumps | — |
-| 6.0–7.5 | Aggregate into R1, R2, F1 | — |
-| 7.5–9.0 | Write-up and limitations | — |
-| 9.0–10.0 | Buffer, disk cleanup, commit | — |
+| 2.0–2.25 | Launch Stage-1 sweep on GPU 2, background, 30 eps × 2 models (~3 h) | — |
+| 2.25–5.0 | Stage-2 metric code + fixture tests (CPU, fully overlapping the sweep) | §4.3 separates the two synthetic fixtures |
+| 5.0–5.5 | Sweep completes; Stage 2 over full dumps | — |
+| 5.5–7.0 | Aggregate into R1, R2, F1 | — |
+| 7.0–8.5 | Write-up and limitations | — |
+| 8.5–10.0 | Buffer, disk cleanup, commit | — |
 
-Sizing at an assumed ~2 s per imagine: 30 eps × ~9 probe steps × 4 poses × 10
-hypotheses × 2 models ≈ 21.6k imagines ≈ 12 GPU-hours, sharded to ~3 h across 4
-GPUs. The 0.0–0.5 calibration replaces the assumption with a measurement and
-K / stride are set from it — this gate exists because the whole schedule hangs
-off that one number.
+**Budget arithmetic.** 30 eps × ~9 probe steps × 1 pose × K=10 × 2 models =
+5,400 imagines. At the assumed 2 s that is ~3.0 h on GPU 2, fitting the
+2.25–5.25 window. The 0.0–0.5 calibration replaces the assumption with a
+measurement, because the whole schedule hangs off that one number:
+
+| measured s/imagine | action |
+|---|---|
+| ≤ 1.0 | add back the ±45° probe poses (3 poses, ~4.5 h) |
+| 1.0–2.3 | proceed as specified |
+| 2.3–4.0 | raise stride to P=6 (~6 probe steps/ep) |
+| > 4.0 | P=6 **and** K=6; note the reduced K in the §4.3 caveat |
+
+K is cut last and only in the worst case, since §4.3 degrades fastest with K.
 
 **Required test (2.5–5.0 window).** §4.3 must be validated against two synthetic
 fixtures before it is trusted on real data: a known-bimodal occupancy set (PR
@@ -251,7 +275,7 @@ support the claim, and the finding reverts to §4.1 + §4.2 only.
 | Risk | Mitigation |
 |---|---|
 | Diversity comes out near-zero at T=0.5 | Report honestly. It is a real finding about the operating point, and §4.3 still characterises whatever structure exists. Do not silently retune temperature to get a better number. |
-| Per-imagine slower than assumed | 0.0–0.5 gate; cut K or stride |
+| Per-imagine slower than assumed | 0.0–0.5 gate and the §6 budget table; cut poses, then stride, then K |
 | DFoT probe-API parity breaks in the nav interface | Detected at 0.0–0.5; fall back to comparing at the video-frame level |
 | Disk fills (100% used, 139 GB free) | Compact dumps, cleanup after aggregation, monitor during sweep |
-| GPU contention with concurrent nav ablations | Operator is freeing GPUs; honour the GPUs 0–3 constraint and never kill another user's jobs |
+| GPU contention with concurrent nav ablations | Confined to GPU 2, clear as of 2026-07-27; never touch another user's jobs on 0/1/3 |
