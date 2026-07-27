@@ -31,9 +31,23 @@ def test_single_element_input_does_not_divide_by_zero():
     S = affinity_from_distance(np.zeros((1, 1)))
     assert np.all(np.isfinite(S)) and S[0, 0] == pytest.approx(1.0)
 
-def test_all_equal_off_diagonal_distances_does_not_divide_by_zero():
+def test_all_zero_off_diagonal_distances_trigger_the_scale_fallback():
+    # median off-diagonal distance is 0 here, so the scale<=0 fallback to
+    # 1.0 genuinely fires (probed directly: this is the case the old,
+    # misnamed constant-2.0 test claimed to cover but didn't).
+    S = affinity_from_distance(np.zeros((4, 4)))
+    assert np.all(np.isfinite(S))
+    np.testing.assert_allclose(S, np.ones((4, 4)))
+
+def test_uniform_off_diagonal_distances_give_uniform_off_diagonal_similarity():
+    # median is 2.0 here (nonzero), so this exercises the ordinary
+    # auto-scale path, not the fallback -- it pins a different, legitimate
+    # property: constant input distance gives constant output similarity.
     D = np.full((4, 4), 2.0); np.fill_diagonal(D, 0.0)
-    assert np.all(np.isfinite(affinity_from_distance(D)))
+    S = affinity_from_distance(D)
+    off = ~np.eye(4, dtype=bool)
+    assert np.all(np.isfinite(S))
+    np.testing.assert_allclose(S[off], np.full(off.sum(), S[off][0]))
 
 def test_participation_ratio_is_one_for_identical_hypotheses():
     S = np.ones((10, 10))
