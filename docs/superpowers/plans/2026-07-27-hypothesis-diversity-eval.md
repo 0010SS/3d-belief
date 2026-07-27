@@ -1,277 +1,144 @@
-# Multi-Hypothesis Diversity Evaluation Implementation Plan (v2)
+# Multi-Hypothesis Diversity Evaluation Implementation Plan (v3)
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task.
 
-**Goal:** Quantify that 3D-Belief's multi-hypothesis scene completions are diverse in unobserved regions, consistent in observed regions, and structured rather than noisy — answering a reviewer's request.
+**Goal:** Quantify that 3D-Belief's multi-hypothesis completions are diverse where the scene is unobserved, consistent where it is observed, and structured rather than noisy — with DFoT-VGGT as a stochastic baseline.
 
-**Architecture:** Reuse the repo's existing inference path. `splat_belief/experiment/compare_samplers.py` already builds the model once and re-runs a fixed scene set along a varying axis; `_run_single_scene` already seeds every RNG from `cfg.seed`, namespaces its output directory by seed, and exports the Gaussian scene to `.ply` plus per-step rendered frames. Multi-hypothesis sampling is that file with the sampler axis replaced by a **seed axis**. All metrics are computed offline on CPU from the dumped `.ply` + frames.
+**Architecture:** Reuse `scripts/vision_metrics/run_vision_predictions.py` unchanged. It already runs 3D-Belief and DFoT on *common* SPOC episodes, already accepts `--episode` to pin an exact episode list, already seeds all RNGs from `--seed`, and already writes an `observed` / `imagined_kf0_to_kf1` / `imagined_kf1_to_kf2` frame split per episode. **Multi-hypothesis sampling is that script run K times with K seeds and a pinned episode list.** All metrics are frame-space and computed offline on CPU.
 
-**Tech Stack:** Python 3.10, PyTorch, NumPy 1.23.5, SciPy 1.13.1, scikit-learn 1.7.2, pytest 9.1.1, Matplotlib, Open3D (`.ply` reading).
+**Tech Stack:** Python 3.10, NumPy 1.23.5, SciPy 1.13.1, scikit-learn 1.7.2, pytest 9.1.1, Matplotlib, LPIPS (already in `wm_baselines/agent/perception/metrics.py`).
 
-**Spec:** `docs/superpowers/specs/2026-07-27-hypothesis-diversity-eval-design.md`. Spec §3.2 (probe poses) and §4.5 (coverage vs GT) are **descoped in v2** — see Scope Changes. v1 of this plan is archived at `2026-07-27-hypothesis-diversity-eval-v1-superseded.md`.
+**Spec:** `docs/superpowers/specs/2026-07-27-hypothesis-diversity-eval-design.md`. v3 supersedes v1/v2; see Scope Changes.
 
 ## Global Constraints
 
-- **`PYTHONNOUSERSITE=1` on every Python invocation.** `~/.local/lib/python3.10/site-packages` hijacks `pluggy`/`pandas`/`dask`; without it pytest will not start.
-- **GPU 4 only** (`CUDA_VISIBLE_DEVICES=4`), operator-authorised override of the standing "GPUs 0–3 only" rule. GPU 4 shares a `lyra2` training job — **never kill it**; on OOM, stop and report.
-- **Do not run any GPU job without the operator's explicit go-ahead.** Tasks A, C, D are CPU-only and proceed freely; Task B writes code but must stop before executing it.
-- **Python:** `/home/ubuntu/jhu-tianmin/miniconda3/envs/3d-belief/bin/python`. Anything importing Open3D runs via `scripts/spmem/py3db`.
-- **Data:** `/home/ubuntu/jhu-tianmin/yyin34/3d-belief/data` and `/home/ubuntu/jhu-tianmin/yyin34/3d-belief/checkpoints`, already the targets of the repo's `data`/`checkpoints` symlinks — use relative paths, do not rewrite configs.
-- **Fixed experiment parameters:** `K = 10` hypotheses per scene, seeds `4242 + k` for `k` in `0..9`, `temperature=0.5`, `sampler=dpm_solver_pp`, `sampling_steps=15`, `IMAGE_SIZE=256`, checkpoint `checkpoints/3d_belief_spoc_256.pt`.
-- **Models:** 3D-Belief, and DFoT-VGGT as the stochastic baseline.
-- **Commit with explicit paths** (`git add <path>`), never `git add -A` — the working tree carries unrelated in-flight changes from another workstream.
-- **Disk at 100% (~139 GB free).** `.ply` scenes are the bulk; abort if free space drops below 40 GB.
+- **`PYTHONNOUSERSITE=1` on every Python invocation.** `~/.local` hijacks `pluggy`; without it pytest will not start.
+- **GPU 4 only** (`CUDA_VISIBLE_DEVICES=4`), operator-authorised override of the standing "GPUs 0–3 only" rule. GPU 4 shares a `lyra2` training job — **never kill it**; on OOM stop and report.
+- **No GPU job may run without the operator's explicit go-ahead.** Tasks A, C, D are CPU-only. Task B writes code and pins episodes (CPU), then **stops**.
+- **Python:** `/home/ubuntu/jhu-tianmin/miniconda3/envs/3d-belief/bin/python`; Open3D-importing code via `scripts/spmem/py3db`.
+- **Data:** `data/spoc` (`test` split, 135 scenes), `checkpoints/` — both already symlinked to `/home/ubuntu/jhu-tianmin/yyin34/3d-belief/`. Use relative paths; do not rewrite configs.
+- **Fixed parameters:** **K = 10** hypotheses, seeds `4242 + k` for `k` in `0..9`; **30 episodes**, pinned; models `3d_belief,dfot`.
+- **Commit with explicit paths**, never `git add -A` — the tree carries unrelated in-flight work.
+- **Disk at 100% (~139 GB free).** Abort if free space drops below 40 GB.
 
-## Scope Changes from v1
+## Scope Changes
 
 | Dropped | Why |
 |---|---|
-| AI2-THOR / `StretchController` replay harness | The dataset path (`data_for_temporal`) supplies frames and poses directly, and episodes additionally ship recorded `rgb/` + `pose/`. No simulator needed. |
-| Timing calibration spike | The first smoke run yields the same number for free. |
-| `probe_poses.py` | The camera path comes from the dataset's `render_poses`; there are no probe poses to compute. |
-| Best-of-K / target-localization vs GT (spec §4.5) | Best-of-K is monotone in K by construction and was already downgraded to descriptive-only. It was the **sole** consumer of GT occupancy, which was the sole reason for the simulator. Fidelity is already reported in `RESULTS.md`; this evaluation answers diversity, which is intrinsic and needs no GT. |
+| AI2-THOR replay harness; `probe_poses.py`; timing spike | The dataset path supplies frames and poses; `run_vision_predictions.py` supplies the rollout. Nothing to build. |
+| Best-of-K / coverage vs GT | Monotone in K by construction, already downgraded to descriptive-only; it was the sole consumer of GT occupancy. |
+| **All BEV / 3D geometry metrics** (`bev.py`, entropy over occupancy, 3D pairwise IoU, frustum mask) | Operator chose frame-space-only so both models are measured identically. Only 3D-Belief emits geometry natively; DFoT's 3D in the paper comes from a VGGT lift, and building that lift was the main cost v3 exists to avoid. |
 
-**Consequence to state in the write-up:** these numbers describe belief under a fixed observation stream, not under closed-loop navigation. The probe was open-loop by design — so the K hypotheses share one frozen belief state — but the scope limit is real and must be stated, not buried.
+**State plainly in the write-up:** diversity is measured over *rendered frames*, not reconstructed geometry. The paper's claim is about 3D completions, so this is indirect evidence — rendered views of the hypotheses differ, which is necessary but not sufficient for 3D diversity. Do not overstate it.
 
 ## File Structure
 
 | File | Responsibility |
 |---|---|
-| `splat_belief/experiment/sample_hypotheses.py` | Task B. K-seed multi-hypothesis sampler, modelled on `compare_samplers.py`. GPU. |
-| `scripts/diversity/run_hypotheses.sh` | Task B launcher, modelled on `scripts/inference/validate.sh`. |
-| `scripts/diversity/bev.py` | Shared-grid BEV rasterization + frustum observed-mask. Pure NumPy. |
-| `scripts/diversity/metrics.py` | Entropy, pairwise IoU, participation ratio, cluster count, masked pixel std. Pure NumPy/SciPy. |
-| `scripts/diversity/compute_diversity.py` | Stage 2 driver over `.ply` + frames. |
-| `scripts/diversity/aggregate.py` | Table R1 + Figure R1. |
-| `tests/diversity/test_bev.py`, `test_metrics.py` | Tests for the pure modules. |
+| `scripts/diversity/metrics.py` | Affinity, participation ratio, cluster count, pixel std. Pure NumPy/SciPy. |
+| `tests/diversity/test_metrics.py` | Tests, including the structure gate. |
+| `scripts/diversity/pin_episodes.py` | Task B, CPU. Selects 30 episodes once, writes `scene,start,kf1,kf2` tokens. |
+| `scripts/diversity/run_hypotheses.sh` | Task B, GPU. K seeded runs of `run_vision_predictions.py`. |
+| `scripts/diversity/compute_diversity.py` | Task C. Frame-space metrics over the K runs. |
+| `scripts/diversity/aggregate.py` | Task D. Table R1 + Figure R1. |
 
 ---
 
-### Task A: Pure metric modules
+### Task A: Frame-space metric module
 
-This code has already been written and executed against its tests (38 passing, including the structure gate). This task is transcription plus verification plus one new function — not design.
-
-**Files:**
-- Create: `scripts/diversity/bev.py`, `scripts/diversity/metrics.py`
-- Test: `tests/diversity/test_bev.py`, `tests/diversity/test_metrics.py`
+**Status: in progress.** An earlier dispatch built a geometry version (commit `296c9b4`); it is being re-scoped. Final state must be `metrics.py` + `test_metrics.py` only — no `bev.py`, no `test_bev.py`.
 
 **Interfaces produced:**
-- `GridSpec(x_min, z_min, nx, nz, resolution)` — NamedTuple
-- `rasterize(points, grid, height_lo=0.15, height_hi=1.8) -> bool (nz,nx)`
-- `region_masks(observed_occ) -> (unobserved, observed)`
-- `frustum_observed_mask(poses, fov_deg, grid, max_range_m=3.0) -> bool (nz,nx)` — **new in v2**
-- `mean_entropy_bits(masks, region, miller_madow=True) -> float`
-- `pairwise_iou(masks, region) -> (K,K)`; `iou_disagreement(masks, region) -> float`
-- `participation_ratio(similarity) -> float`; `cluster_count(similarity, max_clusters=6) -> int`
+- `affinity_from_distance(distance, scale=None) -> (K,K)` — `S = exp(-D/scale)`, `scale` defaulting to the median off-diagonal distance. A Gaussian affinity is PSD, which keeps `participation_ratio`'s eigenvalue reading valid; `1 - D/D.max()` is not.
+- `participation_ratio(similarity) -> float`
+- `cluster_count(similarity, max_clusters=6) -> int`
 - `masked_pixel_std(renders, mask) -> float`
 
-Reference implementations and the full test suite already exist at
-`/tmp/claude-1000/-home-ubuntu-jhu-tianmin-zwen19-3d-belief/617f3e15-e94b-47b2-ac72-89ce6a5e7b89/scratchpad/`
-(`scripts/diversity/{bev,metrics}.py`, `tests/diversity/test_{bev,metrics}.py`).
-
-- [ ] **Step 1: Copy the verified modules and tests in, dropping `best_of_k_curve` and its 6 tests**
-
-- [ ] **Step 2: Run the suite to confirm it passes unchanged**
-
-```bash
-cd /home/ubuntu/jhu-tianmin/zwen19/3d-belief && \
-PYTHONNOUSERSITE=1 /home/ubuntu/jhu-tianmin/miniconda3/envs/3d-belief/bin/python \
-  -m pytest tests/diversity/ -v
-```
-
-Expected: 32 passed (38 minus the 6 best-of-K tests). The gate test
-`test_GATE_bimodal_and_noise_have_matched_entropy_but_differ_in_structure` must
-pass — it is what separates structured multimodality from per-cell noise, and it
-carries the rebuttal.
-
-- [ ] **Step 3: Write the failing tests for `frustum_observed_mask`**
-
-Four behaviours, each its own test:
-
-```python
-def _grid():
-    return GridSpec(x_min=-5.0, z_min=-5.0, nx=100, nz=100, resolution=0.1)
-
-def _cell(grid, x, z):
-    return (int((z - grid.z_min) / grid.resolution),
-            int((x - grid.x_min) / grid.resolution))
-
-def test_cell_ahead_within_range_is_observed():
-    g = _grid(); m = frustum_observed_mask([np.eye(4)], 90.0, g, max_range_m=3.0)
-    assert m[_cell(g, 0.0, 2.0)]
-
-def test_cell_behind_the_camera_is_not_observed():
-    g = _grid(); m = frustum_observed_mask([np.eye(4)], 90.0, g, max_range_m=3.0)
-    assert not m[_cell(g, 0.0, -2.0)]
-
-def test_cell_beyond_max_range_is_not_observed():
-    g = _grid(); m = frustum_observed_mask([np.eye(4)], 90.0, g, max_range_m=1.0)
-    assert not m[_cell(g, 0.0, 2.0)]
-
-def test_two_poses_give_the_union_of_their_masks():
-    g = _grid()
-    p2 = np.eye(4); p2[:3, 3] = [2.0, 0.0, 0.0]
-    a = frustum_observed_mask([np.eye(4)], 90.0, g)
-    b = frustum_observed_mask([p2], 90.0, g)
-    both = frustum_observed_mask([np.eye(4), p2], 90.0, g)
-    np.testing.assert_array_equal(both, a | b)
-```
-
-- [ ] **Step 4: Implement `frustum_observed_mask` and run the tests**
-
-Mark a BEV cell observed if its centre is within `max_range_m` of a camera
-position **and** its bearing relative to that camera's heading is within
-`fov_deg/2`. Union over all supplied poses. Pure geometry — no depth, no model
-output — so the mask is identical across hypotheses and across models, which is
-exactly what makes the observed/unobserved split a fair control rather than a
-quantity each model gets to define for itself.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add scripts/diversity/bev.py scripts/diversity/metrics.py tests/diversity/
-git commit -m "diversity: BEV rasterization, observed-region mask, and diversity metrics"
-```
+The structure gate `test_GATE_bimodal_and_noise_differ_in_structure` must pass: a bimodal render set (5 copies of A, 5 of B) must give `PR < 3.0`, an i.i.d.-noise set of comparable mean pairwise distance must give `PR > 2 x PR_bimodal`. It is the only metric separating structured multimodality from per-sample jitter, and it carries the rebuttal.
 
 ---
 
-### Task B: K-seed multi-hypothesis sampler
+### Task B: Pin episodes, then the seeded sweep
 
-**Files:**
-- Create: `splat_belief/experiment/sample_hypotheses.py`
-- Create: `scripts/diversity/run_hypotheses.sh`
+**Files:** `scripts/diversity/pin_episodes.py`, `scripts/diversity/run_hypotheses.sh`
 
-**Interfaces:**
-- Consumes: nothing from Task A.
-- Produces: per-scene, per-seed output directories containing `.ply` scenes and rendered frames, plus `hypotheses_manifest.json`.
+**Why pinning matters:** `sample_episodes` (`run_vision_predictions.py:193`) draws its episode set from `random.Random(args.seed)`. If we varied `--seed` without pinning, each "hypothesis" would be of a *different scene* — the K samples would not be comparable and every diversity number would be meaningless. Pinning via `--episode` makes `--seed` affect sampling noise only.
 
-Read `splat_belief/experiment/compare_samplers.py` first — it is the template,
-and most of what is needed already exists there:
+- [ ] **Step 1 (CPU): `pin_episodes.py`**
 
-- `_run_single_scene(trainer, cfg, *, scene_descriptor, save_root, ...)` runs one
-  full autoregressive imagination rollout for one scene and writes its artifacts.
-- It seeds `random` / `np.random` / `torch` from `cfg.seed` (`compare_samplers.py:96-107`).
-- Its save folder is already seed-namespaced: `visuals_{video_idx}_{start_idx}_{end_idx}_{seed}`.
-- It exports the Gaussian scene via `export_gaussians_to_ply` when
-  `inference_save_scene` is set, and writes `frames/rendered_*.png` per step.
+Load `SPOCDatasetSeq` on `data/spoc` / `test`, call the existing `sample_episodes(dataset, args)` once with `--num-episodes 30 --seed 0`, and write one `scene,start,kf1,kf2` token per line to `outputs/diversity/episodes.txt`, plus a JSON sidecar with the full `EpisodeSpec` fields for the record. Token format is validated by `parse_episode_token` (`scripts/vision_metrics/common.py:265`): exactly four ints, `start < kf1 < kf2`.
 
-The change is small: **replace the sampler axis with a seed axis.** Build the
-model once, then run `_run_single_scene` K times per scene with `seed = 4242 + k`.
+Verify by round-tripping every written token back through `parse_episode_token` — a token that cannot be parsed would fail 10 runs deep into the sweep.
 
-- [ ] **Step 1: Write `sample_hypotheses.py`**
+- [ ] **Step 2 (CPU): `run_hypotheses.sh`**
 
-Add an explicit `seed` parameter to the copied `_run_single_scene` rather than
-mutating `cfg` between calls — a mutated `cfg` is how a stale seed silently leaks
-into the next hypothesis.
+For `k` in `0..9`: run `run_vision_predictions.py` with `--models 3d_belief,dfot`, `--seed $((4242+k))`, every pinned episode passed as a repeated `--episode` flag, and `--output-root outputs/diversity/hyp_$k`. Model it on `scripts/vision_metrics/run_vision_comparison.sh` for the checkpoint/env block. Set `CUDA_VISIBLE_DEVICES=4`, `PYTHONNOUSERSITE=1`.
 
-Loop order: **scene outer, seed inner**, so a partial run yields complete K-sets
-for some scenes rather than partial K-sets for all. A partial K-set is unusable —
-entropy and participation ratio are both K-dependent.
+Seeds are the **hypothesis** axis; the episode list is identical across all K runs and both models.
 
-Set `inference_save_scene=true`; the `.ply` is the geometry artifact Stage 2
-consumes. Write `hypotheses_manifest.json` at the run root recording, per scene:
-the scene descriptor, the K seeds, and the K output directory paths.
+- [ ] **Step 3: STOP. Request operator go-ahead.** Report that code is ready and state the exact command. Do not execute.
 
-- [ ] **Step 2: Write the launcher `scripts/diversity/run_hypotheses.sh`**
+- [ ] **Step 4 (after go-ahead): smoke run**, K=2 seeds on 2 episodes, and report wall-clock per run.
 
-Model on `scripts/inference/validate.sh`: copy its Hydra override block (encoder
-config, model type, semantic config) and set `temperature=0.5`,
-`sampler=dpm_solver_pp`, `sampling_steps=15`, `IMAGE_SIZE=256`,
-`CHECKPOINT_PATH=checkpoints/3d_belief_spoc_256.pt`,
-`INFERENCE_SAMPLE_FROM_DATASET=false` so the fixed scene pool is used and every
-model sees identical scenes.
+**Stop-and-report:** if the two seeds produce identical frames, `--seed` is not reaching the sampler and every downstream number would be zero by construction. Check both models separately — DFoT and 3D-Belief have different runners and one may honour the seed while the other does not.
 
-**Note:** `splat_belief/config/inference/temporal_indices.py` currently holds a
-single scene `(3962, 0, 122)`. Extend it to the evaluation scene set, or pass the
-scene list via a new config key — do not silently evaluate on one scene and
-report it as an aggregate.
-
-- [ ] **Step 3: STOP — request operator go-ahead before any GPU run**
-
-Do not execute the sampler. Report that the code is ready, state the exact
-command you intend to run, and wait. The operator has explicitly reserved the
-GPU decision.
-
-- [ ] **Step 4: (after go-ahead) Smoke-run one scene with K=3; report wall-clock per hypothesis**
-
-Verify the K output directories differ. **If the `.ply` files are byte-identical,
-stop** — the sampler is not consuming the reseeded RNG and every downstream
-number would be zero by construction.
-
-- [ ] **Step 5: (after go-ahead) Full run for both models, then commit**
+- [ ] **Step 5 (after go-ahead): full sweep**, 10 seeds x 30 episodes x 2 models.
 
 ---
 
-### Task C: Stage-2 metric driver
+### Task C: Frame-space metric driver
 
-**Files:**
-- Create: `scripts/diversity/compute_diversity.py`
+**Files:** `scripts/diversity/compute_diversity.py`
 
-**Interfaces:**
-- Consumes: `GridSpec`, `rasterize`, `frustum_observed_mask`, all of `metrics.py` (Task A); the dumps from Task B.
-- Produces: `outputs/diversity/results/<model>_per_step.json`, one record per (scene, step) with keys `scene`, `step`, `coverage`, `entropy_unobs`, `entropy_obs`, `iou_disagreement_unobs`, `iou_disagreement_obs`, `pixel_std_unobs`, `pixel_std_obs`, `participation_ratio`, `cluster_count`.
+**Produces:** `outputs/diversity/results/<model>_per_episode.json`, one record per (episode, split) with keys `episode`, `split`, `n_frames`, `mean_pairwise_lpips`, `pixel_std`, `participation_ratio`, `cluster_count`.
 
-Per (scene, step): read the K `.ply` files, take the Gaussian means as point
-clouds, derive one `GridSpec` covering the union of all K clouds so the grid is
-shared and the K masks are comparable, `rasterize` each, build the observed mask
-with `frustum_observed_mask` from the keyframe poses observed *up to that step*,
-then call each metric with the unobserved and the observed region.
+For each model and episode, gather the K runs' frames for that episode from `outputs/diversity/hyp_*/models/<model>/<episode>/<split>/frames/`. For each split (`observed`, `imagined_kf0_to_kf1`, `imagined_kf1_to_kf2`) and each frame index present in all K:
 
-Two rules that decide whether the aggregate is honest:
+1. `mean_pairwise_lpips` — mean off-diagonal LPIPS across the K renders. Headline diversity number. Reuse `lpips_distance` from `wm_baselines/agent/perception/metrics.py`.
+2. `pixel_std` — `masked_pixel_std` with an all-ones mask.
+3. Build the K x K LPIPS distance matrix, convert via `affinity_from_distance`, then `participation_ratio` and `cluster_count`.
+
+The `observed` split is the **consistency control** and must be reported beside the imagined splits. Reporting imagined diversity alone is exactly what lets a reviewer answer "your model is just unstable".
+
+Rules that decide whether the aggregate is honest:
 
 ```python
-# A step whose unobserved region is empty has no diversity to measure. Emit NaN
-# and let the aggregator drop it -- emitting 0.0 manufactures a "low diversity"
-# result out of fully-observed steps.
-if unobs.sum() == 0:
-    record["entropy_unobs"] = float("nan")
+# Only compare frame indices present in ALL K runs. A frame missing from one
+# run would otherwise be silently compared across a smaller K, and both
+# participation_ratio and the LPIPS mean are K-dependent.
 
-# Never silently skip a step that fails to load. Count it and print the total,
-# so the reported step counts are auditable against the dump directory.
+# Never silently skip an episode that fails to load. Count it and print the
+# total, so reported counts are auditable against the dump directories.
 ```
 
-- [ ] **Step 1: Write the driver**
-- [ ] **Step 2: Unit-test on synthetic `.ply` files** (two known-different clouds written with `open3d`), CPU only — no GPU and no dependence on Task B having run
-- [ ] **Step 3: Commit**
+- [ ] **Step 1:** write the driver
+- [ ] **Step 2:** unit-test on synthetic frame sets (a known-identical set -> ~0 diversity; a known-different set -> >0), CPU only, no dependence on Task B having run
+- [ ] **Step 3:** commit
 
 ---
 
 ### Task D: Aggregate, figure, write-up
 
-**Files:**
-- Create: `scripts/diversity/aggregate.py`, `docs/diversity_evaluation.md`
+**Files:** `scripts/diversity/aggregate.py`, `docs/diversity_evaluation.md`
 
-**Table R1**, one row per model: entropy (unobs / obs), `1−`pairwise IoU
-(unobs / obs), masked pixel std (unobs / obs), participation ratio, cluster
-count — each `mean ± std` with the contributing step count printed alongside.
+**Table R1**, per model x split: mean pairwise LPIPS, pixel std, participation ratio, cluster count — `mean ± std` across episodes, with `n_episodes` printed.
 
-**Figure R1**: (a) diversity vs. observed coverage, both models; (b) qualitative —
-K hypothesis BEVs for one scene plus the per-cell entropy heatmap.
+**Figure R1**: (a) diversity by split (observed vs the two imagined horizons), both models; (b) qualitative — the K hypothesis renders of one frame, side by side.
 
-Use `np.nanmean`/`np.nanstd` throughout and report `n_steps_used` per cell — the
-NaNs from Task C exist to be dropped here, and a dropped-step count must never be
-invisible.
+Use `np.nanmean`/`np.nanstd`; report `n_episodes_used` per cell so dropped episodes are never invisible.
 
-**Write-up** must state plainly, not as buried caveats:
-- Entropy alone cannot distinguish multimodality from per-cell noise; that is why
-  the participation ratio is reported beside it.
-- The K used, since entropy and participation ratio are both K-dependent.
-- These numbers describe belief under a **fixed observation stream**, not
-  closed-loop navigation.
-- Coverage-vs-GT was descoped; fidelity is reported in `RESULTS.md`.
-- If the diversity-vs-coverage trend is flat, say so as a limitation rather than
-  dropping the panel.
-
-- [ ] **Step 1: Write `aggregate.py`**
-- [ ] **Step 2: Generate table + figure**
-- [ ] **Step 3: Verify every number in the write-up against `summary.json`**
-- [ ] **Step 4: Clean disk (`scripts/spmem/cleanup_disk.sh`), commit**
+**Write-up must state plainly:**
+- Diversity is measured over rendered frames, not geometry — indirect evidence for a 3D claim.
+- K = 10; both participation ratio and the LPIPS mean are K-dependent.
+- The `observed` split is the consistency control; give its numbers next to the imagined ones.
+- `imagined_kf0_to_kf1` vs `imagined_kf1_to_kf2` are two prediction horizons — if diversity grows with horizon, that is the calibration evidence; if flat, say so.
+- If diversity is near zero at `temperature=0.5`, report it. Do not retune temperature to get a better number.
 
 ---
 
 ## Stop-and-Report Conditions
 
-1. **Task B Step 4** — `.ply` files identical across seeds. The sampler is not consuming the reseeded RNG; every downstream number would be zero by construction.
-2. **Task A Step 2** — the structure gate test fails. The participation ratio cannot separate structure from noise, so it cannot support the claim; the finding reverts to entropy + pairwise IoU only.
-3. **Any GPU OOM** — GPU 4 is shared with a `lyra2` training job. Stop and report; never free memory by killing it.
-4. **Observed-region entropy comparable to unobserved** — the model is inconsistent where it has data. Report it; do not retune temperature to hide it.
+1. **Task B Step 4** — identical frames across seeds. `--seed` is not reaching the sampler; every downstream number would be zero by construction. Check each model separately.
+2. **Task A** — structure gate fails. The participation ratio cannot separate structure from noise; the finding reverts to LPIPS + pixel std only.
+3. **Any GPU OOM** — GPU 4 shares a `lyra2` job. Stop and report; never kill it.
+4. **`observed`-split diversity comparable to imagined** — the model is inconsistent where it has data. Report it; do not tune it away.
