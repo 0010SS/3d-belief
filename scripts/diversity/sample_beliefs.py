@@ -278,6 +278,14 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+        # Without these, cuDNN may pick different algorithms/accumulation
+        # order across calls even with the same seed, so repeated draws
+        # would not be bit-identical -- which would silently break the
+        # zero-diversity control (K copies of one seed must give TMD
+        # exactly 0). Matches compare_samplers.py:_run_single_scene's
+        # existing precedent for the same reason.
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
 def sample_episode_beliefs(
