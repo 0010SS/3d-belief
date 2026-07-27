@@ -267,6 +267,7 @@ def process_episode(ep_dir: Path) -> dict[str, Any]:
         "n_pts_omega_per_hyp": [int(c.shape[0]) for c in clouds_omega],
         "tmd_omega": tmd_omega,
         "cd_to_gt_omega": cd_to_gt_omega,
+        "mean_cd": cd_to_gt_omega,  # explicit alias: cd_to_gt_omega IS the mean per-hyp Chamfer to GT
         "best_of_k_cd": best_cd,
         "spread_error_ratio": ratio,
         "participation_ratio": pr,
