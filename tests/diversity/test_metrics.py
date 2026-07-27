@@ -27,6 +27,14 @@ def test_degenerate_zero_scale_does_not_divide_by_zero():
     S = affinity_from_distance(np.zeros((3, 3)), scale=0.0)
     assert np.all(np.isfinite(S))
 
+def test_single_element_input_does_not_divide_by_zero():
+    S = affinity_from_distance(np.zeros((1, 1)))
+    assert np.all(np.isfinite(S)) and S[0, 0] == pytest.approx(1.0)
+
+def test_all_equal_off_diagonal_distances_does_not_divide_by_zero():
+    D = np.full((4, 4), 2.0); np.fill_diagonal(D, 0.0)
+    assert np.all(np.isfinite(affinity_from_distance(D)))
+
 def test_participation_ratio_is_one_for_identical_hypotheses():
     S = np.ones((10, 10))
     assert participation_ratio(S) == pytest.approx(1.0, abs=0.05)
