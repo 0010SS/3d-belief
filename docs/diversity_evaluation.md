@@ -211,10 +211,30 @@ The hypotheses do not collapse — that specific concern is answered with a numb
 claiming otherwise would not survive a reviewer running this measurement
 themselves.
 
-This is compatible with the paper's existing downstream result: replacing
-multi-hypothesis sampling with a single hypothesis drops navigation SR from
-**45.83% to 35.14%**. Diversity that is too narrow can still be useful — the
-modes are real and evidently informative for planning, they are simply
-overconfident as a posterior. Reporting both facts is stronger than defending
-against the first, and it points at a concrete improvement (temperature or
-variance calibration) rather than a defect.
+### Important: which mechanism this measures — UNRESOLVED
+
+This evaluation measures **posterior sampling**: K draws of the belief from one
+fixed observation and one fixed target view, varying only the diffusion noise.
+For a diffusion model that is what "sample the belief K times" means — the noise
+is the hypothesis, and there is no separate mechanism to invoke.
+
+However, a code audit found **no native multi-hypothesis machinery**:
+- every `.sample()` call in the belief path uses `batch_size=1`
+  (`belief_3d_model.py:429,558,634`; `compare_samplers.py:210,240`;
+  `temporal_inference.py:364,405`)
+- no code path draws multiple samples of the *same* view
+- the planner's `k` is `sample_simple_frontier_goals(..., k: int = 3, ...)` —
+  **three frontier goal candidates**, each imagined exactly once by
+  `render_goal_images`
+
+If the paper's "three hypotheses per planning step" refers to that `k`, then it
+is diversity in *where to look*, not in *what might be there*, and the
+45.83% → 35.14% single-hypothesis ablation tests goal-candidate breadth rather
+than posterior spread. **Those are different quantities and must not be conflated
+in the response.** An earlier draft of this document linked them; that link was
+wrong and has been removed.
+
+This does not affect the validity of the numbers above — they characterise the
+belief posterior, which is what the reviewer's "do they capture the actual
+uncertainty" asks about. It affects only which of the paper's claims they speak
+to. **Resolve which mechanism the paper describes before drafting the response.**
