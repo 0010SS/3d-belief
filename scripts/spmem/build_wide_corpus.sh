@@ -55,6 +55,12 @@ while [ "$DONE" -lt "$EPISODES" ]; do
   echo "[wide] rendering ..."
   WORKERS="$WORKERS_RENDER" GPUS="$GPUS_BUILD" CLIPS="$OUT_CLIPS" OUT="$OUT_RENDER" \
     bash scripts/spmem/render_clips_parallel.sh > "$LOGDIR/render_$TARGET.log" 2>&1
+  # render_spoc_clips.py derives its column files from the *.npz glob, but this
+  # loop deletes each npz once rendered — so its columns would list only the npz
+  # still in flight and silently shrink the manifest (observed: 15,000 -> 7,614).
+  # Rebuild from the rendered dirs, which are the ground truth.
+  scripts/spmem/py3db scripts/spmem/rebuild_columns.py \
+    --rendered "$OUT_RENDER" >> "$LOGDIR/render_$TARGET.log" 2>&1
   NR=$(ls -d "$OUT_RENDER"/*/ 2>/dev/null | wc -l)
   echo "[wide] rendered: $NR clips"
 

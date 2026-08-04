@@ -171,3 +171,40 @@ that SpMem is using."
 
 It logs which GPUs SpMem holds on every wait, so the reason for waiting is
 always visible in `outputs/lyra_train/finetune.log`.
+
+## Resumability + disk (audited 2026-07-28)
+
+**Resume is now structural, not pointer-based.** A checkpoint counts as complete
+only if it contains all of `model/ optim/ scheduler/ trainer/`. Earlier code
+picked `ls iter_* | tail -1`, which after a crash returns a half-written
+directory (a 96 GB save takes ~13 min, so that window is wide) and resume then
+fails. Unit-tested, 4 cases:
+
+| scenario | behaviour |
+|---|---|
+| complete 250 + partial 500 from a crash | purge 500, resume from 250 |
+| pointer names a deleted dir, good 250 on disk | **keep 250, resume from it** |
+| only a partial checkpoint exists | purge it, start from base |
+| two complete checkpoints | resume from the newest |
+
+Case 2 is the one that cost us ~5 h: never delete a checkpoint you cannot prove
+is bad.
+
+**A failed save is survivable.** The pruner only deletes checkpoints *older* than
+`latest_checkpoint.txt`, and that file is written only after a successful save.
+So if a save dies mid-write, the previous checkpoint is untouched and the partial
+is purged on the next launch. Worst case is losing `SAVE_ITER` iterations
+(2.6 h), never the run.
+
+**Disk.** One checkpoint is **96 GB** (32 model + 64 optimizer); the checkpointer
+has no option to skip optimizer state. With `KEEP_CKPTS=1`:
+
+| | free |
+|---|---:|
+| steady state, 1 checkpoint | 130 GB |
+| **during a save (old + new coexist)** | **34 GB** |
+
+`disk_ok()` refuses to launch below 111 GB. The live risk is the neighbouring
+`outputs/spmem_train`, which has swung between **37 GB and 118 GB** — an 81 GB
+range. If it peaks while we are saving, that save fails. Survivable (see above)
+but it costs 2.6 h, so keep an eye on headroom.

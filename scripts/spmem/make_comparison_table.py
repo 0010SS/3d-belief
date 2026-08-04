@@ -44,7 +44,15 @@ def load_run(analysis_dir: Path):
     allm = analysis_dir / "all_metrics_concatenated.csv"
     n_eps = None
     if allm.exists():
-        n_eps = pd.read_csv(allm)["episode_id"].nunique()
+        allm_df = pd.read_csv(allm)
+        # Do NOT trust the `episode_id` column: obj_comp_metrics.py fills it from
+        # the wrong path component, so every row reads "trace" and nunique() is
+        # always 1. Derive the episode from the metrics path instead -- it is the
+        # directory immediately above `trace/metrics/`:
+        #   outputs/<row>/<EPISODE>/trace/metrics/metrics_0.json
+        n_eps = (allm_df["file"].astype(str)
+                 .str.extract(r"([^/]+)/trace/metrics/")[0]
+                 .nunique())
     return df, n_eps, None
 
 

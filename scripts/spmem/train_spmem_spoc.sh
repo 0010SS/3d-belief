@@ -24,16 +24,19 @@ GPU_IDS="${GPU_IDS:-0,1,2,3}"
 GRAD_ACCUM="${GRAD_ACCUM:-2}"
 STEPS="${STEPS:-8000}"
 LR="${LR:-1e-5}"
-# MEASURED: one accelerate/DeepSpeed checkpoint is **70 GB**, not the 16 GB the
-# transformer alone weighs — ZeRO-2 also serialises optimizer state for every
-# rank. SpMem's own 250-step cadence would therefore need ~2.2 TB over an
-# 8000-step run. This filesystem runs ~99% full and is shared, so keep exactly
-# one rolling checkpoint and write it rarely. The end-of-run
-# pipe.save_pretrained (~25 GB) is what generation actually loads; the numbered
-# checkpoint exists only to resume, and cleanup_disk.sh drops it once the final
-# transformer/ appears.
+# MEASURED: one accelerate/DeepSpeed checkpoint is large (ZeRO-2 also serialises
+# optimizer state), so they cannot be kept without bound on this ~99%-full shared
+# filesystem.
+#
+# But do NOT solve that with accelerate's own rotation. Its rotation deletes a
+# checkpoint directory while ranks are still writing into it, and the run dies
+# with "FileNotFoundError: diffusion_pytorch_model.safetensors.index.json". That
+# killed a run at step 300 with limit=1 and again at step 750 with limit=2 — the
+# limit is not the fix, the rotation is. Disabled here (huge limit); retention is
+# handled out-of-band by cleanup_disk.sh (KEEP_CKPT), which only removes
+# checkpoints no live run is writing.
 CKPT_STEPS="${CKPT_STEPS:-1000}"
-CKPT_LIMIT="${CKPT_LIMIT:-1}"
+CKPT_LIMIT="${CKPT_LIMIT:-1000}"
 # 0 = never validate (needs spmem_validation_flag.patch). In-loop validation
 # also requires Vid_target.mp4 / Vid_source.mp4 per --validation_dir, which the
 # adaptation clips do not carry; check_overfit.py is the monitoring path.
@@ -56,7 +59,12 @@ ZERO_CFG="${ZERO_CFG:-accelerate_configs/zero2.yaml}"
 DATA_CFG="${DATA_CFG:-$REPO_ROOT/outputs/spmem_train/clips_rendered_config}"
 OUT="${OUT:-$REPO_ROOT/outputs/spmem_train/spmem_spoc_ft}"
 MODEL="${MODEL:-$REPO_ROOT/third_party/spmem/ckpt/spmem_ckpt}"
-RESUME="${RESUME:-latest}"
+# RESUME IS BROKEN under the frozen (--trainable_modules) layout: accelerator.
+# load_state raises "Missing key(s) in state_dict: ref_patch_embed..., 
+# perceiver_cross_attention..." because the saved ZeRO-2 partitioning does not
+# match the frozen parameter set. Verified twice. Default to a fresh run; set
+# RESUME=latest only if you have confirmed the checkpoint actually loads.
+RESUME="${RESUME:-}"
 
 # Refuse to start alongside another trainer. Two runs sharing --output_dir race on
 # accelerate's checkpoints_total_limit rotation: one deletes a checkpoint the

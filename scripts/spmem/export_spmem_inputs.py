@@ -285,13 +285,19 @@ def main():
             # (obj_comp_reasoning_agent.py:40) -> single-frame context.
             wm.reset()
             obs = tm.get_observation()
-            wm.update_observation(obs, force_update=False)
-            imagine_poses = tm.imagination_poses
 
+            # Test skip-existing BEFORE running VGGT. update_observation() is a
+            # full VGGT forward pass; running it and only then noticing the step
+            # is already on disk made resuming a 2,589-step export burn ~50 min
+            # without producing a single new file. get_observation() above must
+            # still run -- it is what advances the task state.
             if args.skip_existing and npz_path.exists():
                 step += 1
                 done = tm.is_done()
                 continue
+
+            wm.update_observation(obs, force_update=False)
+            imagine_poses = tm.imagination_poses
 
             initial_pose = wm.initial_location["pose"]
             rel = np.stack([np.linalg.inv(initial_pose) @ p for p in imagine_poses], 0)

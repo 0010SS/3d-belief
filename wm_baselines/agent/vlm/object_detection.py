@@ -25,8 +25,19 @@ safety_settings = [
     ),
 ]
 
-MODEL_NAME = "gemini-2.5-flash"
+# Segmentation model. The `gemini-2.5-*` family now returns masks as
+# `<start_of_mask><seg_N>...` tokens whose codebook is not public, so the
+# original pin decodes to zero usable masks on every frame and the pipeline as
+# released cannot produce a single scored row. Among models that emit locally
+# decodable geometry, `gemini-robotics-er-1.6-preview` is pinned because its
+# mask area is far more stable across repeated identical calls than
+# `gemini-3.5-flash` (sd 1.3% vs 3.3% of image over 5 trials, and 3.5-flash
+# returned a usable mask in 0/5). Stability matters more than usual here: these
+# masks *define* the evaluation crop that gets unprojected and scored, rather
+# than being model output under evaluation.
+MODEL_NAME = "gemini-robotics-er-1.6-preview"
 TEMPERATURE = 0.5
+NORM_SCALE = 1000.0  # Gemini normalises spatial coordinates to 0-1000
 
 def _empty_detections() -> sv.Detections:
     return sv.Detections(
@@ -158,6 +169,142 @@ def _safe_detections_from_json(result_text: str, resolution_wh: Tuple[int, int])
     )
 
 
+def _rasterize_mask(spec, resolution_wh: Tuple[int, int]):
+    """Turn one `mask` field into a boolean (H, W) array, or None if undecodable.
+
+    The response format varies **per call** even for a fixed model, so shapes are
+    discriminated by element arity rather than by trusting a single format:
+
+    * ``[[y, x], ...]``               -- polygon vertices (arity 2)
+    * ``[[y0, x0, y1, x1], ...]``     -- union of axis-aligned rectangles (arity 4)
+    * ``[y, x, y, x, ...]``           -- flat alternating run
+    * ``"data:image/png;base64,..."`` -- legacy PNG, retained so previously
+                                         captured responses still parse
+
+    Coordinates are normalised by ``NORM_SCALE`` and rasterised with PIL.
+    Returning None (rather than a blank mask) is deliberate: a blank mask would
+    flow downstream and score as a total miss, which is indistinguishable from
+    the model genuinely predicting nothing.
+    """
+    from PIL import ImageDraw
+
+    W, H = resolution_wh
+
+    # Legacy base64 PNG
+    if isinstance(spec, str):
+        s = spec.strip()
+        if not s:
+            return None
+        if s.startswith("data:"):
+            s = s.split(",", 1)[-1]
+        try:
+            import base64, io
+            m = Image.open(io.BytesIO(base64.b64decode(s))).convert("L")
+            if m.size != (W, H):
+                m = m.resize((W, H), Image.Resampling.NEAREST)
+            arr = np.asarray(m) > 127
+            return arr if arr.any() else None
+        except Exception:
+            return None
+
+    if not isinstance(spec, (list, tuple)) or len(spec) == 0:
+        return None
+
+    def sx(v):
+        return float(v) / NORM_SCALE * W
+
+    def sy(v):
+        return float(v) / NORM_SCALE * H
+
+    img = Image.new("1", (W, H), 0)
+    draw = ImageDraw.Draw(img)
+
+    first = spec[0]
+    try:
+        if isinstance(first, (list, tuple)):
+            arity = len(first)
+            if arity == 2:                                   # polygon [y, x]
+                pts = [(sx(p[1]), sy(p[0])) for p in spec
+                       if isinstance(p, (list, tuple)) and len(p) >= 2]
+                if len(pts) < 3:
+                    return None
+                draw.polygon(pts, fill=1)
+            elif arity == 4:                                 # rectangle union
+                drew = False
+                for r in spec:
+                    if not (isinstance(r, (list, tuple)) and len(r) >= 4):
+                        continue
+                    y0, x0, y1, x1 = (sy(r[0]), sx(r[1]), sy(r[2]), sx(r[3]))
+                    if x1 < x0:
+                        x0, x1 = x1, x0
+                    if y1 < y0:
+                        y0, y1 = y1, y0
+                    if x1 > x0 and y1 > y0:
+                        draw.rectangle([x0, y0, x1, y1], fill=1)
+                        drew = True
+                if not drew:
+                    return None
+            else:
+                return None
+        else:                                                # flat y, x, y, x...
+            flat = [float(v) for v in spec]
+            if len(flat) < 6 or len(flat) % 2:
+                return None
+            pts = [(sx(flat[i + 1]), sy(flat[i])) for i in range(0, len(flat), 2)]
+            draw.polygon(pts, fill=1)
+    except Exception:
+        return None
+
+    arr = np.asarray(img, dtype=bool)
+    return arr if arr.any() else None
+
+
+def _detections_from_gemini(text: str, resolution_wh: Tuple[int, int]) -> sv.Detections:
+    """Parse Gemini's segmentation response into Detections with real masks.
+
+    Replaces ``sv.Detections.from_vlm(VLM.GOOGLE_GEMINI_2_5, ...)``, which only
+    understands the legacy ``data:image/png;base64,...`` mask form. On the newer
+    geometric responses it appends a blank mask, skips its own confidence
+    bookkeeping, and then raises on the length mismatch.
+
+    Detections whose mask cannot be decoded are **dropped**, rather than passed
+    downstream with a blank mask where they would silently score as a total miss.
+    """
+    W, H = resolution_wh
+    items = _extract_json_list(text)
+    if items is None:
+        return _empty_detections()
+
+    boxes, masks = [], []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        box = it.get("box_2d")
+        if not (isinstance(box, (list, tuple)) and len(box) >= 4):
+            continue
+        m = _rasterize_mask(it.get("mask"), resolution_wh)
+        if m is None:
+            continue
+        ymin, xmin, ymax, xmax = [float(v) for v in box[:4]]
+        x0, x1 = xmin / NORM_SCALE * W, xmax / NORM_SCALE * W
+        y0, y1 = ymin / NORM_SCALE * H, ymax / NORM_SCALE * H
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        boxes.append([max(0.0, x0), max(0.0, y0), min(float(W), x1), min(float(H), y1)])
+        masks.append(m)
+
+    if not boxes:
+        return _empty_detections()
+    return sv.Detections(
+        xyxy=np.asarray(boxes, dtype=np.float32),
+        confidence=np.ones((len(boxes),), dtype=np.float32),
+        class_id=np.zeros((len(boxes),), dtype=np.int64),
+        mask=np.asarray(masks, dtype=bool),
+    )
+
+
 def segment_label_with_gemini(
     image_np: np.ndarray,
     label: str,
@@ -226,31 +373,7 @@ def segment_label_with_gemini(
 
     resolution_wh = image.size
 
-    # Primary path: use supervision parser
-    try:
-        detections = sv.Detections.from_vlm(
-            vlm=sv.VLM.GOOGLE_GEMINI_2_5,
-            result=response.text,
-            resolution_wh=resolution_wh,
-        )
-
-        # Guard against the exact crash you hit: N>0 but confidence empty
-        n = len(detections)
-        if n > 0:
-            if detections.confidence is None or np.asarray(detections.confidence).shape != (n,):
-                detections = sv.Detections(
-                    xyxy=np.asarray(detections.xyxy, dtype=np.float32).reshape(-1, 4),
-                    confidence=np.ones((n,), dtype=np.float32),
-                    class_id=(
-                        np.asarray(detections.class_id, dtype=np.int64).reshape(-1)
-                        if detections.class_id is not None and np.asarray(detections.class_id).shape == (n,)
-                        else np.zeros((n,), dtype=np.int64)
-                    ),
-                    mask=getattr(detections, "mask", None),
-                )
-    except Exception:
-        # Fallback: parse JSON ourselves; if that fails return empty
-        detections = _safe_detections_from_json(response.text, resolution_wh=resolution_wh)
+    detections = _detections_from_gemini(response.text or "", resolution_wh)
 
     if not return_annotated:
         return detections

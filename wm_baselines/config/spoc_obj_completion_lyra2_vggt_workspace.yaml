@@ -40,7 +40,12 @@ agent:
   world_model:
     # Task-specific Lyra-2 caches; the world_model default points at
     # obj_comp, which would be wrong for the other two tasks.
-    lyra_cache_dir: outputs/lyra_gen/zeroshot/obj_comp
+    # LYRA_TAG selects which generation sweep to score (e.g. zeroshot vs
+    # adapted1750). It is an env var rather than a literal because this line
+    # silently overrides the world_model default, so editing only the default
+    # -- as I first did -- changes nothing and the run fails a hundred steps
+    # later with a missing-cache error naming the *old* tag.
+    lyra_cache_dir: outputs/lyra_gen/${oc.env:LYRA_TAG,adapted1750}/obj_comp
     lyra_inputs_dir: outputs/spmem_inputs/obj_comp
     camera: ${agent.camera}
     model_checkpoint: ${paths.checkpoints.vggt}

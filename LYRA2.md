@@ -435,3 +435,236 @@ visible trend over the same window.
 - Phase A0 is exported for a handful of `obj_perm` episodes only, and the directory is being
   rewritten by a concurrent SpMem job. Re-export for all three tasks once that settles.
 - All 8 GPUs are currently occupied by `splat_belief` training runs (3 at ~66 GB, 5 at ~12 GB).
+
+---
+
+## 10. Convention gate — PASSED, and it measured the adaptation
+
+Run 2026-07-29 on `obj_perm` episode `0_33_house_index_33_obj_DiningTable_3_0`
+(360° in-place spin, 61 GT frames), 161 frames, 35 sampling steps.
+
+**Gate A (letterbox/intrinsics):** PASS — reprojection error 1.1e-13, principal
+point exactly centred, round-trip MAE 0.84.
+
+**Gate B (identity trajectory):** PASS — similarity to the observed frame is
+**1.000 on all 8 keyframes**. Told to hold still, the generator holds perfectly
+still. This isolates and clears the letterbox, the intrinsics and the depth
+conditioning.
+
+**Gate C (handedness):** PASS. At keyframe 1 (36° of rotation, before drift sets
+in) the generation matches the **true** GT index at **0.807** against **0.021**
+at the mirrored index — a 40× margin. A mirrored convention would have inverted
+that.
+
+The first version of this gate reported FAIL. It was wrong: it voted on
+true-vs-mirror at every keyframe, including ones where the generation had drifted
+so far that both similarities were noise, and four such coin-flips outvoted the
+two real matches. The vote now requires an actual match to count, and weights by
+match strength. **Lesson: a gate that cannot distinguish "wrong" from "no signal"
+will manufacture a wrong answer.**
+
+### Adaptation measured on the same gate
+
+Identical inputs, base checkpoint vs `iter_000001500`:
+
+| keyframe | yaw | base | adapted | Δ |
+|---:|---:|---:|---:|---:|
+| 1 | 36° | 0.807 | 0.828 | +0.021 |
+| 2 | 72° | 0.433 | 0.286 | −0.147 |
+| 3 | 144° | −0.144 | −0.081 | +0.063 |
+| 4 | 180° | −0.558 | −0.507 | +0.051 |
+| 5 | 252° | 0.158 | 0.405 | +0.247 |
+| 6 | 288° | 0.053 | 0.115 | +0.062 |
+| 7 | **360°** | **0.037** | **0.495** | **+0.458** |
+| | **mean** | **0.112** | **0.220** | **+0.108** |
+
+**Adaptation nearly doubles fidelity to the true trajectory (1.96×), and improves
+the 360° loop-closure keyframe by 13.4×.** That last row is the case Lyra-2's
+spatial memory exists for — returning to a view after it has left the temporal
+context — and it is the clearest evidence so far that adapting on SPOC transfers
+to this domain.
+
+### What it also shows: zero-shot quality on AI2-THOR is poor
+
+4 of 8 keyframes match no GT frame at all. The model produces coherent indoor
+scenes that are **not the scene it was conditioned on** — it invents a different
+room once rotation exceeds ~70°. Adaptation reduces but does not eliminate this.
+
+**This matters less for `obj_comp` than the numbers suggest.** The 360° spin is a
+worst case; `obj_comp`'s path is **54° of rotation**, which lands between keyframe
+1 (36°, similarity 0.828) and keyframe 2 (72°, 0.286) — the regime where the
+generation still tracks the real scene. The obj_comp row should therefore be
+substantially better than this stress test implies.
+
+### Measured generation cost
+
+**~350 s per 80-frame chunk at 35 sampling steps** on one H100 (351.9 and 344.9
+s/it across two chunks) — faster than the README's ~9 min, but still 254 GPU-h
+for the 2,589 obj_comp steps, i.e. ~64 h on 4 GPUs. DMD's 4-step sampling is what
+makes the sweep feasible and its speed is the next thing to measure.
+
+---
+
+## 11. The geometry metrics were silently dead — upstream Gemini API change
+
+Found 2026-07-30 while scoring the first full obj_comp sweep. **This affects every
+generative baseline in this repo, not just Lyra-2, and it is why `RESULTS.md`'s
+geometry columns do not reproduce on this node.**
+
+### Symptom
+
+Across 95 scored episodes: `metric_bev_iou` and `metric_iou_3d` were **exactly
+0.0 in every one**, while SigLIP (0.759) and recognition (0.684) looked healthy
+and chamfer looked merely bad (2.24 m).
+
+### Chain of causation
+
+1. As of 2026-07, `gemini-2.5-flash` no longer returns a segmentation mask as a
+   base64 PNG data URI. It returns a codebook token sequence:
+   `"mask": "<start_of_mask><seg_93><seg_14><seg_20>..."`. Verified directly
+   against the API: `has data:image: False`, `seg_tok: True`.
+2. `supervision 0.29.1`'s `Detections.from_vlm(VLM.GOOGLE_GEMINI_2_5, ...)` still
+   expects the PNG. It finds no payload and returns an **all-zero mask** — while
+   parsing `box_2d` correctly. **Nothing raises.** The call reports
+   `Object 'sofa' detected by VLM`, `n=1`, `mask_none=False`, `mask.sum()==0`.
+3. `_masked_depth_to_world_pcd` intersects that empty mask with a *perfectly
+   valid* depth map and returns an empty point cloud. Instrumented:
+   `depth(240,240) finite=57600 min=0.73 max=11.38 | mask true=0 | valid=0`.
+4. So `rendered_bbox_3d` is None and both IoUs take the `0.0` guard branch, and
+   `metric_chamfer` silently substitutes `default_chamfer_from_gt`. **The 2.24 m
+   chamfer was never a measurement — it was the default penalty.**
+
+Tally over the sweep: **299 detections, 299 empty point clouds, 0 centres.**
+
+### It is not a Lyra-2 problem
+
+A DFoT-VGGT control on the same episode reproduced it exactly: 4 detections,
+4 empty point clouds, 0 centres. Two false leads were eliminated first — VGGT's
+depth scale (`s_depth` 0.38-0.43, scaled depth median 1.2-2.2 m, `frac <= 1e-6`
+= 0.0000, i.e. the depth was always fine) and the letterbox unpad (the cached
+keyframes are correctly cropped 240x240 with no residual pad bars).
+
+**Plan invariant 6 — "reproduce the DFoT-VGGT row locally before comparing" — is
+the only reason this was caught rather than shipped as a Lyra-2 result.**
+
+### No clean restoration exists
+
+* `gemini-2.0-flash` and `gemini-2.5-flash-lite`: **404** for this key.
+* Prompting explicitly for a base64 PNG: still returns `<seg_>` tokens.
+* The repo's own `_extract_mask_seeded` is **dead code** — nothing calls it, and
+  `_calculate_rendered_metrics` accepts a `seed=` argument it never uses.
+
+### What we do instead, and what it costs
+
+`_repair_empty_masks_from_boxes` (in `wm_baselines/agent/vlm/object_detection.py`)
+fills an all-zero mask from its `box_2d` rectangle, **opt-in via
+`WM_MASK_FROM_BOX=1`**. Opt-in because it changes what the metric means, and it
+must be enabled for **every row in a comparison or none**.
+
+A box is looser than an instance mask: it admits background pixels at other
+depths and inflates the object's 3D extent. So:
+
+> **The geometry columns (BEV IoU, 3D IoU, Chamfer) produced under
+> `WM_MASK_FROM_BOX=1` are NOT comparable to the published `RESULTS.md` rows.**
+> They are valid only between rows scored the same way. SigLIP and Recognition
+> are unaffected, because they read the RGB crop and never touch the mask.
+
+This makes a locally-run DFoT-VGGT reference row **mandatory** rather than
+optional, reversing the earlier decision to skip it: without it there is no valid
+comparison partner for the Lyra-2 row at all.
+
+Sanity check after the fix, episode `110_30_Sofa|2|0`, all 10 steps now scoring:
+BEV IoU 0.23-0.48, 3D IoU 0.22-0.34, chamfer **0.084-0.24** (real, replacing the
+2.24 default), SigLIP up to 0.992. Same regime as the published DFoT row
+(0.372 / 0.242 / 0.189 at visibility 0.95), which is the expected order of
+magnitude.
+
+---
+
+## 12. The `>0.3` episode filter is a no-op — and it decides the conclusion
+
+`scripts/calculate_metrics/obj_comp_metrics.py::_discover_metric_files` has a
+docstring promising it keeps *"only ... episodes whose **last** metrics file has
+both `metric_bev_iou` and `metric_iou_3d` > 0.3"*, and the body carries the
+comment `# Must have both metrics and both strictly > 0.3`. The code does this:
+
+```python
+bev   = data.get("metric_bev_iou", None)
+iou3d = data.get("metric_iou_3d", None)
+if bev is None or iou3d is None:
+    continue
+try:
+    bev_val = float(bev); iou3d_val = float(iou3d)
+except (TypeError, ValueError):
+    continue
+files.extend(metrics_files)      # <- no comparison to 0.3 ever happens
+```
+
+`bev_val` and `iou3d_val` are bound and never used. **Every episode with
+parseable metrics is included.** Measured on the Lyra-2 row: the script reports
+**232** episodes "Included"; only **16** actually clear >0.3 on their final step.
+
+A second, independent discrepancy in the same function: it picks the "last"
+metrics file with `sorted(glob(...))`, which is **lexicographic**, so
+`metrics_10.json` sorts before `metrics_2.json`. For the 17 episodes here with
+more than 10 steps, the "last" file is not the final step.
+
+### Why this is not a footnote
+
+The two populations are not comparable, and the filtered one is by construction
+the subset where the model already succeeded:
+
+| variant | eps | vis | BEV IoU | 3D IoU | Chamfer | SigLIP | Recog |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| no filter | 232 | 0.95 | 0.205 | 0.103 | 0.205 | 0.775 | 0.678 |
+| **>0.3 filter** | **16** | 0.95 | **0.556** | **0.374** | **0.059** | **0.955** | **0.864** |
+| *DFoT-VGGT published* | ? | 0.95 | *0.372* | *0.242* | *0.189* | *0.857* | *0.838* |
+
+**Unfiltered, Lyra-2 is below the published DFoT row. Filtered, it beats it on
+every metric.** Which variant produced `RESULTS.md` is not knowable from this
+code, because the filter that would distinguish them does not run.
+
+Consequence: **no comparison against the published row is defensible**, on either
+protocol. `scripts/lyra/binned_table.py` prints both variants side by side rather
+than silently choosing, and the locally-run DFoT-VGGT reference row — scored with
+the same code, same seed 4242, same 232 episodes, same `WM_MASK_FROM_BOX=1` — is
+the only valid comparison partner.
+
+## 13. Other pre-existing defects found while scoring
+
+Both are in inherited code and hit every row, and both are fixed symmetrically
+(Lyra-2 *and* DFoT-VGGT workspaces) so retention rules stay identical:
+
+1. **`UnboundLocalError` kills a whole shard.** The per-episode
+   `except: continue` calls `self.save(ep_save_path)`, but `ep_save_path` is
+   assigned only *after* `env_interface.reset()` and `agent.reset()`. An AI2-THOR
+   `CreateHouse` timeout in `reset()` therefore makes the handler itself raise,
+   which escapes the per-episode `try` and terminates the run. Observed: one
+   shard lost its remaining ~30 episodes. Fixed by pre-binding
+   `ep_save_path = None` (already a supported value for `save()`).
+
+2. **Zero-size GT crop crashes the save path.** `_step_assets_save` →
+   `to_pil(gt_bbox_image)` → `np.nanmax` on an empty array raises
+   `ValueError: zero-size array to reduction operation fmax`. Episode
+   `96_27_ObjaSock|5|35` hits this reproducibly and cannot complete, so it is
+   dropped from both rows (231/232 scored). Not fixed — it is in the
+   visualisation path, downstream of the metrics, and dropping it symmetrically
+   is cleaner than editing shared save code.
+
+3. **`make_comparison_table.py` reported "1 episode retained"** because
+   `obj_comp_metrics.py` fills `episode_id` from the wrong path component — it is
+   the literal string `"trace"` on every row. Now derived from the metrics path.
+
+## 14. Operational notes
+
+* **GPUs 0/1/2 wedge in AI2-THOR init on this node** — three shards sat 54
+  minutes without starting an episode while GPUs 4-7 ran normally. The same GPUs
+  misbehaved during the Phase A0 export (one shard timed out in `CreateHouse`).
+  Use **4-7** for rollouts.
+* **Orphaned renderers starve new ones.** `thor-CloudRendering` survives its
+  parent python and re-parents to init; 11 orphans from killed runs blocked new
+  `CreateHouse` calls. `run_eval_row.sh` reaps them before each pass, and shard
+  launches are staggered 25 s (5 s was not enough).
+* Eval throughput with the above: **~5 episodes/min across 7 shards**, so the
+  full 232-episode Lyra-2 row scores in well under an hour once it is not
+  fighting itself.

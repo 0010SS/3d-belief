@@ -63,6 +63,14 @@ class SpocObjCompletionSpMemVGGTWorkspace(BaseWorkspace):
         for ep_idx, ep in enumerate(self.task_manager.episodes):
             if episode_filter is not None and ep_idx not in episode_filter:
                 continue
+            # The bare `except:` below calls self.save(ep_save_path), but
+            # ep_save_path is only bound further down inside the try. An
+            # AI2-THOR reset() failure therefore raises UnboundLocalError from
+            # inside the handler, which escapes it and kills the whole run
+            # rather than skipping one episode (cost: ~30 episodes on an earlier
+            # run). Applied identically to the DFoT and Lyra-2 workspaces so all
+            # rows retain episodes under the same rules.
+            ep_save_path = None
             try:
                 self.env_interface.reset(idx=ep_idx)
                 self.agent.reset()

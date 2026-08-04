@@ -63,6 +63,13 @@ class SpocObjCompletionDFoTVGGTWorkspace(BaseWorkspace):
         for ep_idx, ep in enumerate(self.task_manager.episodes):
             if episode_filter is not None and ep_idx not in episode_filter:
                 continue
+            # See the matching comment in the Lyra-2 workspace: the `except`
+            # handler below calls self.save(ep_save_path), which is not yet bound
+            # if reset() raises (AI2-THOR CreateHouse timeouts do). Without this
+            # the handler raises UnboundLocalError and kills the whole run rather
+            # than skipping one episode. Applied to both rows so the reference
+            # and the Lyra-2 row retain episodes under identical rules.
+            ep_save_path = None
             try:
                 self.env_interface.reset(idx=ep_idx)
                 self.agent.reset()

@@ -1,6 +1,7 @@
 import sys
 import os
 import random
+import traceback
 import pathlib
 import torch
 import torch.nn.functional as F
@@ -63,6 +64,16 @@ class SpocObjCompletionLyra2VGGTWorkspace(BaseWorkspace):
         for ep_idx, ep in enumerate(self.task_manager.episodes):
             if episode_filter is not None and ep_idx not in episode_filter:
                 continue
+            # Pre-bind so the `except` handler below can always run. It calls
+            # self.save(ep_save_path), but ep_save_path is only assigned *after*
+            # env_interface.reset() and agent.reset(); an exception in either
+            # (AI2-THOR CreateHouse timeouts do this) made the handler itself
+            # raise UnboundLocalError, which escapes the per-episode try and
+            # kills the whole shard instead of skipping one episode. Observed:
+            # one shard lost its remaining 30 episodes this way. None is already
+            # a supported value for save() -- it is what the no-save-path case
+            # passes.
+            ep_save_path = None
             try:
                 self.env_interface.reset(idx=ep_idx)
                 self.agent.reset()
@@ -91,6 +102,13 @@ class SpocObjCompletionLyra2VGGTWorkspace(BaseWorkspace):
                 print(f"Saved results to: {result_paths}")
             except:
                 result_paths = self.save(ep_save_path)
+                # Diagnostic only -- the bare `except: continue` is inherited
+                # verbatim from the DFoT-VGGT workspace and its behaviour is
+                # unchanged. Without this, a strict-mode cache miss and a real
+                # bug are indistinguishable: both print one line and move on,
+                # and a run where *every* episode failed still looks like a
+                # successful run that simply retained few episodes.
+                traceback.print_exc()
                 print(f"Error in episode {self.task_manager.current_ep_name}, skipping to next episode.")
                 continue
 

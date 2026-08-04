@@ -40,6 +40,7 @@ SAVE_ITER="${SAVE_ITER:-250}"  # bound crash loss to 2.6 h; collaborators do int
 VIZ_EVERY="${VIZ_EVERY:-500}"
 KEEP_CKPTS="${KEEP_CKPTS:-2}"
 LR="${LR:-3e-5}"                 # Lyra's own experiment lr; 1e-4 was for overfitting
+MIN_GPUS="${MIN_GPUS:-4}"      # 4 is the only working config -- see the note below
 POLL_SECONDS="${POLL_SECONDS:-300}"  # poll often; grab a window as soon as it opens
 CANDIDATE_GPUS="${CANDIDATE_GPUS:-0 1 2 3 4 5 6 7}"
 
@@ -99,8 +100,71 @@ prune_checkpoints() {
   fi
 }
 
+# Resume ONLY from a checkpoint the trainer declared complete.
+#
+# `latest_checkpoint.txt` is written after a successful save, so it is the only
+# trustworthy completeness marker. Scanning `ls iter_* | tail -1` instead would
+# return a directory that a crash left half-written -- a 96 GB save takes ~13 min,
+# so the window for that is wide -- and resuming from it fails with a corrupt or
+# missing shard. Never guess from the directory listing.
 latest_checkpoint() {
-  ls -1d "$CKPT_DIR"/iter_* 2>/dev/null | sort -V | tail -1
+  local f="$CKPT_DIR/latest_checkpoint.txt" name
+  [ -f "$f" ] || return 0
+  name=$(tr -d '"'"'[:space:]'"'"' < "$f")
+  [ -n "$name" ] && [ -d "$CKPT_DIR/$name" ] && echo "$CKPT_DIR/$name"
+}
+
+# Completeness is checked STRUCTURALLY, not by trusting the pointer file.
+# A finished save contains all four sub-directories; an interrupted one does
+# not. This matters because the pointer can be stale (ours was, after a bug
+# deleted the checkpoint it named) and because deleting a directory we cannot
+# prove is bad is exactly how a resumable run becomes unresumable.
+ckpt_complete() {
+  [ -d "$1/model" ] && [ -d "$1/optim" ] && [ -d "$1/scheduler" ] && [ -d "$1/trainer" ]
+}
+
+# Newest structurally-complete checkpoint, pointer or no pointer.
+newest_complete() {
+  local d
+  for d in $(ls -1d "$CKPT_DIR"/iter_* 2>/dev/null | sort -V -r); do
+    if ckpt_complete "$d"; then echo "$d"; return 0; fi
+  done
+}
+
+# Remove only directories we can PROVE are incomplete. A complete checkpoint is
+# never touched here; thinning complete ones is the pruner's job.
+purge_incomplete() {
+  local d
+  for d in $(ls -1d "$CKPT_DIR"/iter_* 2>/dev/null | sort -V); do
+    if ! ckpt_complete "$d"; then
+      log "purging incomplete checkpoint $(basename "$d") ($(du -sh "$d" 2>/dev/null | cut -f1)) — missing model/optim/scheduler/trainer"
+      rm -rf "$d"
+    fi
+  done
+}
+
+# A save needs ~96 GB free on top of the checkpoint already on disk. Launching
+# without that headroom means the save fails mid-write, which is precisely how an
+# unresumable run happens.
+CKPT_BYTES_GB="${CKPT_BYTES_GB:-96}"
+disk_ok() {
+  local avail
+  avail=$(df -BG --output=avail "$REPO_ROOT" | tail -1 | tr -dc '0-9')
+  [ "$avail" -ge $((CKPT_BYTES_GB + 15)) ]
+}
+
+# The trainer auto-resumes from `latest_checkpoint.txt` and PREFERS it over any
+# checkpoint.load_path we pass. If that file names a directory that no longer
+# exists the run dies with FileNotFoundError before training starts, so drop the
+# pointer whenever it is stale.
+drop_stale_pointer() {
+  local f="$CKPT_DIR/latest_checkpoint.txt" name
+  [ -f "$f" ] || return 0
+  name=$(tr -d '"'"'[:space:]'"'"' < "$f")
+  if [ -z "$name" ] || [ ! -d "$CKPT_DIR/$name" ]; then
+    log "latest_checkpoint.txt points at missing '''$name''' — removing stale pointer"
+    rm -f "$f"
+  fi
 }
 
 [ -f "$CLIPS/all_filter.lst" ] || { log "ERROR: no corpus at $CLIPS"; exit 1; }
@@ -114,13 +178,35 @@ while true; do
   fi
   read -r -a GPUS <<< "$(idle_gpus)"
   N=${#GPUS[@]}
-  if [ "$N" -lt 4 ]; then
-    log "only $N idle GPU(s) of [$CANDIDATE_GPUS] (SpMem holds: [$(spmem_gpus)]); need 4. Waiting ${POLL_SECONDS}s."
+  if [ "$N" -lt "$MIN_GPUS" ]; then
+    log "only $N idle GPU(s) of [$CANDIDATE_GPUS] (SpMem holds: [$(spmem_gpus)]); need $MIN_GPUS. Waiting ${POLL_SECONDS}s."
     sleep "$POLL_SECONDS"; continue
   fi
 
+  # 4 GPUs runs the validated config. 3 GPUs was short by 374 MiB with plain
+  # AdamW, so it uses 8-bit Adam: that shrinks optimiser moments for the 4.20 B
+  # trainable params from ~16.8 GB to ~8.4 GB, i.e. ~2.8 GB/GPU once FSDP shards
+  # them 3 ways -- comfortably more than the shortfall. It quantises only the
+  # optimiser state, so the trainable parameter set is unchanged and the
+  # overfit-gate evidence still applies. 1 GPU cannot work at any optimiser
+  # setting: with world_size=1 FSDP shards nothing, and the OOM happens in the
+  # forward/backward before optimiser state is even allocated (tested).
+  # TESTED AND REJECTED -- do not retry without new information:
+  #   1 GPU, clean card   -> OOM by 748 MiB. At world_size=1 FSDP shards nothing
+  #                          and the OOM lands in forward/backward, before
+  #                          optimiser state is even allocated.
+  #   3 GPUs, plain AdamW -> OOM by 374 MiB.
+  #   3 GPUs, 8-bit Adam  -> RuntimeError: bitsandbytes
+  #                          optimizer_update_8bit_blockwise got mixed
+  #                          torch.Tensor and DTensor. bnb's fused op does not
+  #                          support FSDP2 sharded parameters. The adamw8bit
+  #                          branch is kept (patches/adamw8bit.patch) but is
+  #                          unusable with this FSDP setup.
+  # => 4 GPUs is the floor. Wait rather than degrade.
+  OPT_OVERRIDE=()
+
   TRAINABLE_OVERRIDE=()
-  if [ "$N" -lt 4 ]; then
+  if false; then
     # DO NOT "reduce the trainable set" here. Measured on this config, the
     # whitelist 'cam_encoder,buffer_encoder,self_attn,clean_patch_embeddings,
     # patch_embedding' resolves to self_attn ONLY -- 4,195,532,800 params, 25.6%
@@ -133,8 +219,14 @@ while true; do
     sleep "$POLL_SECONDS"; continue
   fi
 
+  drop_stale_pointer
+  purge_incomplete
+  if ! disk_ok; then
+    log "only $(df -BG --output=avail "$REPO_ROOT" | tail -1 | tr -dc '0-9')G free; a checkpoint needs ~${CKPT_BYTES_GB}G. Refusing to start. Waiting ${POLL_SECONDS}s."
+    sleep "$POLL_SECONDS"; continue
+  fi
   RESUME=()
-  LAST="$(latest_checkpoint)"
+  LAST="$(newest_complete)"
   if [ -n "$LAST" ]; then
     log "resuming from $(basename "$LAST")"
     RESUME=("checkpoint.load_path=$LAST" "checkpoint.load_training_state=True")
@@ -165,7 +257,7 @@ while true; do
       "checkpoint.save_iter=$SAVE_ITER" \
       "optimizer.lr=$LR" \
       model.config.self_aug_every_k=4 \
-      "${RESUME[@]}" "${TRAINABLE_OVERRIDE[@]}" ) >> "$LOG" 2>&1
+      "${RESUME[@]}" "${TRAINABLE_OVERRIDE[@]}" "${OPT_OVERRIDE[@]}" ) >> "$LOG" 2>&1
   RC=$?
 
   # The trainer writes a checkpoint when it OOMs; that one is not resumable

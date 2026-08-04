@@ -49,24 +49,77 @@ fi
 # killed a run at step 300 with
 # "FileNotFoundError: diffusion_pytorch_model.safetensors.index.json".
 KEEP_CKPT="${KEEP_CKPT:-2}"
+QUIET_MIN="${QUIET_MIN:-30}"     # a dir touched this recently may be mid-write
+
+# Is a final save COMPLETE? save_pretrained writes config.json first and the
+# shards after, so "config.json exists" does NOT mean the save finished. Deleting
+# every numbered checkpoint against a half-written final save would destroy the
+# run's only recoverable state. Require: an index file, every shard it references
+# present, and nothing touched in the last QUIET_MIN minutes.
+final_complete() {
+  local t="$1/transformer"
+  [ -f "$t/config.json" ] || return 1
+  local idx="$t/diffusion_pytorch_model.safetensors.index.json"
+  if [ -f "$idx" ]; then
+    local missing
+    missing=$(python3 - "$idx" "$t" <<'PY'
+import json, os, sys
+idx, d = sys.argv[1], sys.argv[2]
+try:
+    wm = json.load(open(idx)).get("weight_map", {})
+except Exception:
+    print("1"); raise SystemExit
+files = set(wm.values())
+print(str(sum(1 for f in files if not os.path.exists(os.path.join(d, f)))))
+PY
+) || return 1
+    [ "$missing" = "0" ] || return 1
+  else
+    # unsharded save must have a single weights file
+    ls "$t"/*.safetensors >/dev/null 2>&1 || return 1
+  fi
+  # nothing written recently => the save has settled
+  [ -z "$(find "$t" -newermt "-${QUIET_MIN} minutes" -print -quit 2>/dev/null)" ]
+}
+
+# Never touch a checkpoint that is still being written to.
+recently_touched() {
+  [ -n "$(find "$1" -newermt "-${QUIET_MIN} minutes" -print -quit 2>/dev/null)" ]
+}
+
+# Never touch checkpoints belonging to a run whose trainer is alive, except the
+# provably-superseded older ones (keep newest KEEP_CKPT).
+TRAINER_LIVE=$(ps -eo cmd --no-headers | awk '/envs\/spmem\/bin\/python/ && /cogvideox/' | wc -l)
+
 for d in outputs/spmem_train/*/; do
-  if [ -f "$d/transformer/config.json" ]; then
-    for c in "$d"checkpoint-*/; do
-      [ -d "$c" ] || continue
-      say "$c (final transformer/ exists)" "$(sz $c)"
+  ls -d "$d"checkpoint-*/ >/dev/null 2>&1 || continue
+  mapfile -t cks < <(ls -d "$d"checkpoint-*/ 2>/dev/null | sed 's|/$||' | sort -t- -k2 -n)
+  n=${#cks[@]}
+
+  if [ "$TRAINER_LIVE" -eq 0 ] && final_complete "$d"; then
+    # run finished and its final transformer/ is verified complete
+    for c in "${cks[@]}"; do
+      recently_touched "$c" && { say "$c KEEP: touched <${QUIET_MIN}min ago" "$(sz $c)"; continue; }
+      say "$c (final transformer/ verified complete)" "$(sz $c)"
       CANDIDATES+=("$c")
     done
   else
-    # sort numerically by step, drop all but the newest KEEP_CKPT
-    mapfile -t cks < <(ls -d "$d"checkpoint-*/ 2>/dev/null | sed 's|/$||' \
-                        | sort -t- -k2 -n)
-    n=${#cks[@]}
-    if [ "$n" -gt "$KEEP_CKPT" ]; then
-      for ((i=0; i<n-KEEP_CKPT; i++)); do
-        say "${cks[$i]} (superseded; keeping newest $KEEP_CKPT)" "$(sz "${cks[$i]}")"
+    keep="$KEEP_CKPT"
+    [ "$TRAINER_LIVE" -gt 0 ] && keep=$((KEEP_CKPT > 2 ? KEEP_CKPT : 2))
+    if [ "$n" -gt "$keep" ]; then
+      for ((i=0; i<n-keep; i++)); do
+        if recently_touched "${cks[$i]}"; then
+          say "${cks[$i]} KEEP: touched <${QUIET_MIN}min ago" "$(sz "${cks[$i]}")"
+          continue
+        fi
+        say "${cks[$i]} (superseded; newest $keep kept$([ "$TRAINER_LIVE" -gt 0 ] && echo ', trainer live'))" \
+            "$(sz "${cks[$i]}")"
         CANDIDATES+=("${cks[$i]}")
       done
     fi
+    for ((i=n-keep; i<n; i++)); do
+      [ "$i" -ge 0 ] && say "${cks[$i]} KEEP: newest $keep" "$(sz "${cks[$i]}")"
+    done
   fi
 done
 

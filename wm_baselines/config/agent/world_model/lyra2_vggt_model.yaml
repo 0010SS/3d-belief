@@ -9,7 +9,7 @@ name: lyra2_vggt_model
 # Phase A0 export used to index them by observed-frame hash. The inputs dir is
 # the same one SpMem reads — both baselines consume identical observations,
 # poses and keyframe indices. See LYRA2.md.
-lyra_cache_dir: outputs/lyra_gen/zeroshot/obj_comp
+lyra_cache_dir: outputs/lyra_gen/adapted1750/obj_comp
 lyra_inputs_dir: outputs/spmem_inputs/obj_comp
 # Refuse to fabricate frames for un-generated steps; a silent fallback would
 # quietly corrupt the metrics.

@@ -140,6 +140,117 @@ scripts/spmem/pyspmem scripts/spmem/validate_conventions.py \
   `OPENAI_API_KEY` (`gpt-5-mini` recognition) in the metric path.
 - Seed **4242** everywhere (RESULTS.md value; the rollout scripts default to 42).
 
+## Scoring an obj_comp row — READ THIS BEFORE TRUSTING ANY NUMBER
+
+Established while producing the Lyra-2 row (2026-07-29/31). Full detail in
+[`GEMINI_EVAL_BREAKAGE.md`](GEMINI_EVAL_BREAKAGE.md). Applies identically to
+SpMem — nothing here is Lyra-specific.
+
+### The eval silently produced all-zero geometry, and it was not the model
+
+`gemini-2.5-flash` stopped returning masks as base64 PNG; it now emits
+`<start_of_mask><seg_N>...` codebook tokens. `supervision 0.29.1` decodes those
+to an **all-zero mask while parsing the box correctly**, so nothing raises: the
+log cheerfully prints `Object 'x' detected by VLM`, the masked point cloud comes
+back empty, `rendered_bbox_3d` is None, **`metric_bev_iou` and `metric_iou_3d`
+are exactly 0.0**, and `metric_chamfer` silently substitutes
+`default_chamfer_from_gt` — a penalty, not a measurement.
+
+Measured on a full DFoT-VGGT run: **744 detections, 744 empty masks (100%)**.
+Two false leads were eliminated first: VGGT depth was fine (57,600/57,600 finite
+pixels, 0.73-11.38 m) and the letterbox crop was fine.
+
+**If you see BEV IoU = 3D IoU = 0.000, do not report it as a model result and do
+not debug the generator. Check the mask first.**
+
+The fix is already in `wm_baselines/agent/vlm/object_detection.py` and matches
+the collaborator's protocol — **do not change it, and do not diverge from it**:
+
+* `MODEL_NAME = "gemini-robotics-er-1.6-preview"` (chosen for mask-area
+  stability: sd 1.3% vs 3.3% for `gemini-3.5-flash`, which returned a usable
+  mask in 0/5 trials)
+* `_detections_from_gemini` replaces `sv.Detections.from_vlm`, handling polygon
+  `[y,x]`, rectangle unions `[y0,x0,y1,x1]`, a flat alternating `y,x` run, and
+  legacy base64 PNG — **discriminated by element arity, because the format
+  varies per call even for a fixed model**
+* undecodable detections are **dropped**, never passed downstream as a blank
+  mask
+
+Everything else is untouched: `obj_comp_metrics.py`, the task manager, the
+reasoning agent, and the metric implementations.
+
+### How to run it
+
+```bash
+bash scripts/lyra/run_eval_row.sh <agent_key> <trace_dir_name> <gpus> <passes>
+# SpMem:
+bash scripts/lyra/run_eval_row.sh obj_comp_spmem_vggt spoc_obj_completion_spmem_vggt 4,5,6,7 4
+```
+
+It wraps the README entry point (`scripts/rollouts/reasoning.sh`) unchanged and
+adds only what long runs need: episode sharding across GPUs, retry passes, and
+orphan cleanup. Then score with the stock aggregator:
+
+```bash
+scripts/spmem/py3db scripts/calculate_metrics/obj_comp_metrics.py \
+    outputs/<trace_dir_name> --outdir outputs/analysis/<tag> --bins 10
+scripts/spmem/py3db scripts/spmem/make_comparison_table.py --run "SpMem-VGGT=outputs/analysis/<tag>"
+```
+
+Check progress/completeness with
+`scripts/spmem/py3db scripts/lyra/eval_status.py --trace outputs/<dir> [--no-gen-check]`.
+An episode is complete only when its `metrics_*.json` count equals its exported
+`step_*.npz` count.
+
+### Operational traps that cost hours
+
+* **Use GPUs 4-7.** GPUs 0-2 wedge in AI2-THOR init on this node — three shards
+  sat 54 minutes without starting a single episode while 4-7 ran normally.
+* **Reap orphaned renderers.** `thor-CloudRendering` outlives its parent python
+  and re-parents to init; 11 orphans from killed runs starved every new
+  `CreateHouse` call. `run_eval_row.sh` does this per pass; do it manually after
+  any kill. Nothing else on this node runs AI2-THOR.
+* **Stagger shard launches ~25 s.** 5 s was not enough; concurrent `CreateHouse`
+  calls time out.
+* **A transient Gemini 503 abandons an episode mid-way**, and because the
+  workspace's bare `except:` still calls `save()`, the truncated episode looks
+  finished. `obj_comp_metrics.py` then scores it at whatever step it died on.
+  The retry passes handle this — do not skip them.
+* **`ep_save_path` crash.** The stock per-episode `except:` calls
+  `self.save(ep_save_path)` before that variable is assigned, so an AI2-THOR
+  `reset()` failure raises `UnboundLocalError`, escapes the handler and kills the
+  whole run (cost: ~30 episodes). The DFoT and Lyra-2 workspaces are patched with
+  `ep_save_path = None`; **apply the same one-line guard to the SpMem workspace.**
+* **Episode `96_27_ObjaSock|5|35` cannot complete** — `to_pil(gt_bbox_image)` →
+  `np.nanmax` on a zero-size GT crop raises `ValueError`. Pre-existing; drop it
+  symmetrically from every row (231/232).
+
+### Reading the numbers honestly
+
+* **The `>0.3` episode filter never runs.** `_discover_metric_files` documents it
+  and even comments `# Must have both metrics and both strictly > 0.3`, but binds
+  `bev_val`/`iou3d_val` and never compares them. 232 episodes are "Included"
+  where 16 qualify. `git log` shows the threshold was never present in any
+  commit, so published numbers are unfiltered too — it is a constant, not a
+  discrepancy. **Do not "fix" it for one row only.**
+* **`N` counts step records, not episodes**, and mid-visibility bins are thin:
+  episodes average 4.5 steps and visibility jumps ~0 → 1.0, so the 0.55 bin draws
+  on **51 of 232 episodes (22%)** while 0.05/0.95 draw on 210/221. Report the
+  per-row episode count.
+* **Chamfer is centroid-centred and squared.** Both point clouds are translated
+  to the origin before comparison, so it measures **shape only — all translation
+  error is removed** — and `chamfer_np(squared=True)` returns m², so 0.12 is
+  ~0.25 m RMS, not 12 cm. It can also reward under-segmentation.
+* **~53% of steps yield no usable mask**, but that tracks visibility (75% at
+  0.05, ~33% at 0.85) — at low visibility the target genuinely is not in frame,
+  so returning nothing is correct. Those steps hard-zero **all five** metrics via
+  the early return, which is why absolute values sit below the old protocol's.
+* **Report the standard binned `obj_comp_metrics.py` output** in the paper table,
+  because that is what the re-run baselines use. `scripts/lyra/interp_table.py`
+  (per-episode interpolation at fixed visibility, 4x the coverage) and
+  `--detected-only` are companion analyses — **only valid if every row is
+  recomputed the same way.**
+
 ## Fairness invariants — do not violate
 
 1. `SpMemReplayModel` overrides only the generator; geometry + metrics inherited.
@@ -149,6 +260,12 @@ scripts/spmem/pyspmem scripts/spmem/validate_conventions.py \
 3. Memory point cloud comes from the SPOC-finetuned VGGT — same geometry the
    baseline gets, not GT depth, not DA3.
 4. SpMem and DFoT rows run on the identical episode subset + seed.
+4b. **Every row in a comparison must be scored with the same segmentation model
+   and mask parser.** `gemini-robotics-er-1.6-preview` + `_detections_from_gemini`
+   is now the protocol. A row scored with the old `gemini-2.5-flash` path has
+   BEV/3D IoU of exactly 0.0 and a penalty chamfer, and is not comparable to
+   anything — including the published `RESULTS.md` rows, which predate the API
+   change. See the scoring section above.
 5. `dfot_finetune_spoc.ckpt` was tuned on the full SPOC train split; we adapt
    SpMem on contamination-free SPOC *val* trajectories — a documented asymmetry
    (see `SPMEM.md` §10.2).

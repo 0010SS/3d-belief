@@ -40,7 +40,7 @@ agent:
   world_model:
     # Task-specific SpMem caches; the world_model default points at
     # obj_comp, which would be wrong for the other two tasks.
-    spmem_cache_dir: outputs/spmem_gen/zeroshot/obj_comp
+    spmem_cache_dir: outputs/spmem_gen/final/obj_comp
     spmem_inputs_dir: outputs/spmem_inputs/obj_comp
     camera: ${agent.camera}
     model_checkpoint: ${paths.checkpoints.vggt}
